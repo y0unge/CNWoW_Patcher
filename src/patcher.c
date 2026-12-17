@@ -2004,7 +2004,10 @@ static DWORD PeSectionLength(const IMAGE_SECTION_HEADER *s) {
 }
 
 // 解析并校验 PE32+ 头/节表。只保留校验必需的信息，任何越界、重叠、非 x64 都拒绝。
-static BOOL PeLoadImage(PeReadFn read, void *ctx, PeImage *out) {
+// mapped=TRUE 时读取的是进程内映射头：客户端会改写 Machine / SizeOfHeaders /
+// NumberOfRvaAndSizes 等字段，因此映射头只校验结构稳定的字段（与磁盘头的
+// 对比交给 PeSameImage），不能要求这些被改写的字段仍与磁盘一致。
+static BOOL PeLoadImageEx(PeReadFn read, void *ctx, PeImage *out, BOOL mapped) {
     IMAGE_DOS_HEADER dos;
     IMAGE_FILE_HEADER fh;
     IMAGE_OPTIONAL_HEADER64 opt;
@@ -2017,17 +2020,21 @@ static BOOL PeLoadImage(PeReadFn read, void *ctx, PeImage *out) {
     ntRva = (DWORD)dos.e_lfanew;
     if (!read(ctx, ntRva, &sig, 4) || sig != IMAGE_NT_SIGNATURE) return FALSE;
     if (!read(ctx, ntRva + 4, &fh, (DWORD)sizeof(fh))) return FALSE;
-    if (fh.Machine != IMAGE_FILE_MACHINE_AMD64 || !fh.NumberOfSections ||
+    if ((!mapped && fh.Machine != IMAGE_FILE_MACHINE_AMD64) || !fh.NumberOfSections ||
         fh.NumberOfSections > PE_MAX_SECTIONS ||
         fh.SizeOfOptionalHeader < (WORD)sizeof(IMAGE_OPTIONAL_HEADER64)) return FALSE;
     optRva = ntRva + 4 + (DWORD)sizeof(fh);
     if (!read(ctx, optRva, &opt, (DWORD)sizeof(opt))) return FALSE;
-    if (opt.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC || !opt.SizeOfImage ||
-        !opt.SizeOfHeaders || opt.SizeOfHeaders > opt.SizeOfImage) return FALSE;
-    if (optRva + fh.SizeOfOptionalHeader > opt.SizeOfHeaders) return FALSE;
+    if (opt.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC || !opt.SizeOfImage) return FALSE;
+    if (!mapped && (!opt.SizeOfHeaders || opt.SizeOfHeaders > opt.SizeOfImage)) return FALSE;
+    if (!mapped && optRva + fh.SizeOfOptionalHeader > opt.SizeOfHeaders) return FALSE;
     tableRva = optRva + fh.SizeOfOptionalHeader;
     tableSize = (DWORD)fh.NumberOfSections * (DWORD)sizeof(IMAGE_SECTION_HEADER);
-    if (tableRva > opt.SizeOfHeaders || tableSize > opt.SizeOfHeaders - tableRva) return FALSE;
+    if (mapped) {
+        if (tableRva > opt.SizeOfImage || tableSize > opt.SizeOfImage - tableRva) return FALSE;
+    } else if (tableRva > opt.SizeOfHeaders || tableSize > opt.SizeOfHeaders - tableRva) {
+        return FALSE;
+    }
     for (WORD i = 0; i < fh.NumberOfSections; i++) {
         IMAGE_SECTION_HEADER *s = &out->sections[i];
         DWORD len, start;
@@ -2035,8 +2042,8 @@ static BOOL PeLoadImage(PeReadFn read, void *ctx, PeImage *out) {
         len = PeSectionLength(s);
         if (!len) continue;
         start = s->VirtualAddress;
-        if (start < opt.SizeOfHeaders || start >= opt.SizeOfImage ||
-            len > opt.SizeOfImage - start) return FALSE;
+        if (start >= opt.SizeOfImage || len > opt.SizeOfImage - start) return FALSE;
+        if (!mapped && start < opt.SizeOfHeaders) return FALSE;
     }
     for (WORD i = 0; i < fh.NumberOfSections; i++) {
         DWORD ia = out->sections[i].VirtualAddress;
@@ -2054,6 +2061,10 @@ static BOOL PeLoadImage(PeReadFn read, void *ctx, PeImage *out) {
     out->numberOfSections = fh.NumberOfSections;
     out->sizeOfOptionalHeader = fh.SizeOfOptionalHeader;
     return TRUE;
+}
+
+static BOOL PeLoadImage(PeReadFn read, void *ctx, PeImage *out) {
+    return PeLoadImageEx(read, ctx, out, FALSE);
 }
 
 // 内存映像头与磁盘文件头必须指同一份映像：客户端会改写部分映射头字段，
@@ -2092,7 +2103,7 @@ static BOOL PeReadRemote(void *ctx, DWORD rva, void *buf, DWORD len) {
 }
 static BOOL PeLoadRemote(HANDLE h, BYTE *base, PeImage *out) {
     PeRemoteCtx ctx = { h, base };
-    return PeLoadImage(PeReadRemote, &ctx, out);
+    return PeLoadImageEx(PeReadRemote, &ctx, out, TRUE);
 }
 
 typedef struct { FILE *file; } PeDiskCtx;

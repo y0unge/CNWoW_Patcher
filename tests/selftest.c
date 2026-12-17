@@ -158,6 +158,15 @@ int main(void) {
         rd.buf = bad;
         check(PeLoadImage(SelftestPeRead, &rd, &diskPe) && !PeSameImage(&pe, &diskPe),
               "pe: detects disk/memory header mismatch");
+        memcpy(bad, img, sizeof(img));
+        ((IMAGE_NT_HEADERS64*)(bad + 0x80))->FileHeader.Machine = 0x200;
+        ((IMAGE_NT_HEADERS64*)(bad + 0x80))->OptionalHeader.SizeOfHeaders = 0x7fd0c98f;
+        ((IMAGE_NT_HEADERS64*)(bad + 0x80))->OptionalHeader.NumberOfRvaAndSizes = 0x7fd0c98f;
+        rd.buf = bad;
+        check(!PeLoadImage(SelftestPeRead, &rd, &diskPe),
+              "pe: disk parser rejects rewritten header fields");
+        check(PeLoadImageEx(SelftestPeRead, &rd, &diskPe, TRUE) && PeSameImage(&pe, &diskPe),
+              "pe: mapped parser accepts rewritten header fields");
     }
     {
         PinRec r;
