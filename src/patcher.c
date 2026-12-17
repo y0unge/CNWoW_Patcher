@@ -4654,7 +4654,8 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
         // 持续读取游戏内存。
         LONG vMiss = 0;
         // 初始值 2 不算“固定”：继续每 5 秒看到进世界那次钳回；
-        // 补写成功后等 30 秒再确认，仍为 2 就停止暴力操作。
+        // 补写成功后改为每 30 秒复查，但仍持续到监视截止时刻——进世界
+        // 可能晚于第一次补写，客户端会再次把档位钳回 1。
         BOOL vFixed = FALSE;
         BOOL vTimedOut = FALSE;
         if (g_violenceWatchSecs) {
@@ -4662,25 +4663,25 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
             ULONGLONG watchEnd = ViolenceWatchEndTick(GetTickCount64(),
                                                       ProcAgeMsFromFt(GetProcStartTime(pid)), watchMs);
             while (g_thrRunning) {
+                if (GetTickCount64() >= watchEnd) { vTimedOut = TRUE; break; }
                 DWORD wait = ViolenceWatchWaitMs(vFixed, GetTickCount64(), watchEnd);
                 if (!wait) { vTimedOut = TRUE; break; }
                 DWORD w = WaitForSingleObject(h, wait);
                 if (w == WAIT_OBJECT_0) break;
                 if (w == WAIT_FAILED && ++vMiss > 5) break;
                 if (!g_thrRunning) break;
-                if (GetTickCount64() >= watchEnd) { vTimedOut = TRUE; break; }
+                // 等待恰好走到截止时刻时仍做最后一次读取，避免漏掉最后一刻
+                // 的钳回；下一次循环开头再因超时退出。
                 DWORD vNow = 0;
                 if (!ReadProcessMemory(h, base + vRva, &vNow, 4, NULL)) {
                     if (++vMiss > 5) break;
                     continue;
                 }
                 vMiss = 0;
-                if (vNow == 2) {
-                    if (vFixed) break;  // 补写后 30 秒不变：不再操作
-                    continue;           // 还没出现过钳回：继续等
-                }
+                if (vNow == 2) continue;
                 DWORD vOld = vNow;
                 if (!WriteFast(h, base + vRva, &vVal, sizeof(vVal))) {
+                    vFixed = FALSE;
                     VerifySetViolence(pid, 3);
                     continue;
                 }
@@ -4689,7 +4690,7 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
                 VerifySetViolence(pid, vOk ? (vNow == 2 ? 1 : 2) : 3);
                 PinLog("violence relock pid=%lu old=%lu now=%lu writes=%ld",
                        (unsigned long)pid, (unsigned long)vOld, (unsigned long)vNow, (long)vWrites);
-                if (vOk && vNow == 2) vFixed = TRUE;  // 30 秒后再确认
+                vFixed = (vOk && vNow == 2);  // 之后改为 30 秒间隔复查
             }
             if (vTimedOut)
                 PinLog("violence watch timeout pid=%lu age=%llums writes=%ld",
