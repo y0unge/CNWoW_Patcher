@@ -24,6 +24,62 @@ static void check(int cond, const char *name) {
     }
 }
 
+#define SELFTEST_PE_SIZE 0x2000u
+typedef struct { const unsigned char *buf; DWORD size; } SelftestPeReader;
+
+static BOOL SelftestPeRead(void *ctx, DWORD rva, void *buf, DWORD len) {
+    const SelftestPeReader *r = (const SelftestPeReader*)ctx;
+    if (!r || rva > r->size || len > r->size - rva) return FALSE;
+    memcpy(buf, r->buf + rva, len);
+    return TRUE;
+}
+
+static void SelftestBuildPe(unsigned char *img) {
+    IMAGE_DOS_HEADER dos;
+    IMAGE_NT_HEADERS64 nt;
+    IMAGE_SECTION_HEADER *sec;
+    const DWORD ntRva = 0x80;
+    const DWORD secTable = ntRva + 4 + (DWORD)sizeof(IMAGE_FILE_HEADER) +
+                           (DWORD)sizeof(IMAGE_OPTIONAL_HEADER64);
+    int disp;
+    memset(img, 0, SELFTEST_PE_SIZE);
+    memset(&dos, 0, sizeof(dos));
+    dos.e_magic = IMAGE_DOS_SIGNATURE;
+    dos.e_lfanew = (LONG)ntRva;
+    memcpy(img, &dos, sizeof(dos));
+    memset(&nt, 0, sizeof(nt));
+    nt.Signature = IMAGE_NT_SIGNATURE;
+    nt.FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
+    nt.FileHeader.NumberOfSections = 2;
+    nt.FileHeader.SizeOfOptionalHeader = (WORD)sizeof(IMAGE_OPTIONAL_HEADER64);
+    nt.FileHeader.TimeDateStamp = 0x12345678;
+    nt.OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+    nt.OptionalHeader.SizeOfImage = SELFTEST_PE_SIZE;
+    nt.OptionalHeader.SizeOfHeaders = 0x400;
+    memcpy(img + ntRva, &nt, sizeof(nt));
+    sec = (IMAGE_SECTION_HEADER*)(img + secTable);
+    memset(sec, 0, 2 * sizeof(*sec));
+    memcpy(sec[0].Name, ".text", 5);
+    sec[0].VirtualAddress = 0x1000;
+    sec[0].Misc.VirtualSize = 0x400;
+    sec[0].Characteristics = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
+    memcpy(sec[1].Name, ".data", 5);
+    sec[1].VirtualAddress = 0x1800;
+    sec[1].Misc.VirtualSize = 0x400;
+    sec[1].Characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
+    // 0x1100: lea reg, [rip+disp] -> 0x1A00 ("overrideArchive")
+    img[0x1100] = 0x48; img[0x1101] = 0x8D; img[0x1102] = 0x05;
+    disp = (int)(0x1A00 - (0x1100 + 7));
+    memcpy(img + 0x1103, &disp, sizeof(disp));
+    // 0x1200: sete bl; 0x1203: mov [rip+disp], bl -> 0x1900
+    img[0x1200] = 0x0F; img[0x1201] = 0x94; img[0x1202] = 0xC3;
+    img[0x1203] = 0x88; img[0x1204] = 0x1D;
+    disp = (int)(0x1900 - (0x1203 + 6));
+    memcpy(img + 0x1205, &disp, sizeof(disp));
+    img[0x1900] = 1;
+    memcpy(img + 0x1A00, "overrideArchive", 16);
+}
+
 int main(void) {
     InitializeCriticalSection(&g_logCS);
     {
@@ -45,6 +101,64 @@ int main(void) {
     unsigned char needle[] = { 3, 4 };
     check(ContainsBytes(hay, 5, needle, 2) == 1, "ContainsBytes hit");
     check(ContainsBytes(hay, 5, needle + 1, 2) == 0, "ContainsBytes miss");
+    {
+        unsigned char img[SELFTEST_PE_SIZE];
+        unsigned char bad[SELFTEST_PE_SIZE];
+        SelftestPeReader rd;
+        PeImage pe, diskPe;
+        ClientOffsets off;
+        SelftestBuildPe(img);
+        rd.buf = img;
+        rd.size = SELFTEST_PE_SIZE;
+        memset(&off, 0, sizeof(off));
+        off.sig_rva = 0x1200;
+        off.uncensor_rva = 0x1900;
+        off.svc_rva = 0x1848;
+        off.svc_value_off = 0x120;
+        check(PeLoadImage(SelftestPeRead, &rd, &pe), "pe: valid image loads");
+        check(ValidateConfiguredOffsetsImage(&pe, SelftestPeRead, &rd, &off),
+              "pe: configured offsets validate");
+        off.svc_rva = 0x1850;
+        check(!ValidateConfiguredOffsetsImage(&pe, SelftestPeRead, &rd, &off),
+              "pe: svc_rva must equal uncensor - 0xB8");
+        off.svc_rva = 0x1848;
+        memcpy(bad, img, sizeof(img));
+        bad[0x1900] = 2;
+        rd.buf = bad;
+        check(!ValidateConfiguredOffsetsImage(&pe, SelftestPeRead, &rd, &off),
+              "pe: default byte must be 0/1");
+        memcpy(bad, img, sizeof(img));
+        {
+            int disp = (int)(0x1904 - (0x1203 + 6));
+            memcpy(bad + 0x1205, &disp, sizeof(disp));
+        }
+        rd.buf = bad;
+        check(!ValidateConfiguredOffsetsImage(&pe, SelftestPeRead, &rd, &off),
+              "pe: store target must match uncensor");
+        memcpy(bad, img, sizeof(img));
+        bad[0x1A00] = 'X';
+        rd.buf = bad;
+        check(!ValidateConfiguredOffsetsImage(&pe, SelftestPeRead, &rd, &off),
+              "pe: overrideArchive reference must match");
+        memcpy(bad, img, sizeof(img));
+        rd.buf = bad;
+        {
+            IMAGE_SECTION_HEADER *sec = (IMAGE_SECTION_HEADER*)(bad + 0x188);
+            sec[1].VirtualAddress = 0x1300;
+        }
+        check(!PeLoadImage(SelftestPeRead, &rd, &diskPe), "pe: rejects overlapping sections");
+        memcpy(bad, img, sizeof(img));
+        {
+            IMAGE_SECTION_HEADER *sec = (IMAGE_SECTION_HEADER*)(bad + 0x188);
+            sec[1].Misc.VirtualSize = 0x1000;
+        }
+        check(!PeLoadImage(SelftestPeRead, &rd, &diskPe), "pe: rejects section past image end");
+        memcpy(bad, img, sizeof(img));
+        ((IMAGE_NT_HEADERS64*)(bad + 0x80))->FileHeader.TimeDateStamp++;
+        rd.buf = bad;
+        check(PeLoadImage(SelftestPeRead, &rd, &diskPe) && !PeSameImage(&pe, &diskPe),
+              "pe: detects disk/memory header mismatch");
+    }
     {
         PinRec r;
         memset(&r, 0, sizeof(r));
@@ -155,6 +269,7 @@ int main(void) {
         const char *src = "; note\r\n[retail]\r\nuncensor_rva = 0x55\r\ninject = 1\r\ninject_ver = old\r\n\r\n[forever]\r\ninject = 1\r\n";
         FILE *sf = _wfopen(tmpIni, L"wb");
         if (sf) { fwrite(src, 1, strlen(src), sf); fclose(sf); }
+        g_violenceWatchSecs = 300;
         check(IniWriteSettings(tmpIni, FALSE, TRUE), "settings write saves ini");
         DWORD iv = 1;
         wchar_t ivs[64] = L"";
@@ -162,6 +277,8 @@ int main(void) {
               "settings write inject in [settings]");
         check(IniTryFile(tmpIni, L"settings", L"exit_after_game", TRUE, &iv) && iv == 1,
               "settings write exit in [settings]");
+        check(IniTryFile(tmpIni, L"settings", L"violence_watch_secs", TRUE, &iv) && iv == 300,
+              "settings write keeps violence watch seconds");
         check(IniGetString(tmpIni, L"settings", L"inject_ver", ivs, 64) &&
               wcscmp(ivs, APP_VER) == 0, "settings write version in [settings]");
         wchar_t lv[64] = L"";
@@ -181,6 +298,7 @@ int main(void) {
             check(ps && pr && ps < pr, "settings section at top");
         }
         DeleteFileW(tmpIni);
+        g_violenceWatchSecs = VIOLENCE_WATCH_DEFAULT_SECS;
         check(IniWriteSettings(tmpIni, TRUE, TRUE), "settings write creates minimal ini");
         iv = 0;
         check(IniTryFile(tmpIni, L"settings", L"inject", TRUE, &iv) && iv == 1 &&
@@ -212,7 +330,8 @@ int main(void) {
         if (tn && tn < 500) wcscat(tmpIni, L"cnwow_selftest_reconcile.tmp");
         DeleteFileW(tmpIni);
         const char *src =
-            "[settings]\r\ninject = 1\r\ninject_ver = v1.0.0\r\nexit_after_game = 1\r\n\r\n"
+            "[settings]\r\ninject = 1\r\ninject_ver = v1.0.0\r\nexit_after_game = 1\r\n"
+            "violence_watch_secs = 300\r\n\r\n"
             "[retail]\r\nversion = 12.1.7.71423\r\nsha256 = ABCDEF\r\n"
             "uncensor_rva = 0x123456\r\nsvc_rva = 0x123460\r\nsig_rva = 0x123470\r\nsvc_value_off = 0x120\r\n\r\n"
             "[forever]\r\nversion = 1.60.1.71346\r\nuncensor_rva = 0x123456\r\n";
@@ -225,6 +344,8 @@ int main(void) {
               "reconcile keeps inject");
         check(IniTryFile(tmpIni, L"settings", L"exit_after_game", TRUE, &iv) && iv == 1,
               "reconcile keeps exit");
+        check(IniTryFile(tmpIni, L"settings", L"violence_watch_secs", TRUE, &iv) && iv == 300,
+              "reconcile keeps violence watch seconds");
         check(IniGetString(tmpIni, L"settings", L"inject_ver", sv, 64) &&
               wcscmp(sv, APP_VER) == 0, "reconcile updates inject_ver");
         check(IniGetString(tmpIni, L"settings", L"app_ver", sv, 64) &&
@@ -535,6 +656,40 @@ int main(void) {
         check(FindViolenceRva(vcode, sizeof(vcode)) == 0,
               "violence signature rejects broken branch");
     }
+    {
+        // 暴力监视有界：截止时刻从进程启动算起，不会无限期每 5 秒读取内存。
+        ULONGLONG t0 = 1000;
+        ULONGLONG watchMs = (ULONGLONG)VIOLENCE_WATCH_DEFAULT_SECS * 1000ULL;
+        check(ViolenceWatchEndTick(t0, 0, watchMs) == t0 + watchMs,
+              "violence watch starts at process age 0");
+        check(ViolenceWatchEndTick(t0, 60000, watchMs) == t0 + watchMs - 60000,
+              "violence watch deadline accounts for process age");
+        check(ViolenceWatchEndTick(t0, watchMs + 1, watchMs) == t0 &&
+              ViolenceWatchEndTick(t0, 0, 0) == t0 &&
+              ViolenceWatchEndTick(t0, 0, 30000) == t0 + 30000,
+              "violence watch deadline expires for old process");
+        check(ViolenceWatchWaitMs(FALSE, t0, t0 + 4000) == 4000 &&
+              ViolenceWatchWaitMs(FALSE, t0, t0 + 6000) == 5000 &&
+              ViolenceWatchWaitMs(TRUE, t0, t0 + 4000) == 4000 &&
+              ViolenceWatchWaitMs(TRUE, t0, t0 + 40000) == 30000 &&
+              ViolenceWatchWaitMs(FALSE, t0, t0) == 0,
+              "violence watch wait is clamped to deadline");
+    }
+    {
+        // 自动退出倒计时：新工作开始时重置，状态暂时读不到时保持，
+        // 不能让多开客户端在处理完成前被自动退出打断。
+        const ULONGLONG delay = 120000;
+        ULONGLONG deadline = UpdateAutoExitDeadline(0, 1000, delay, TRUE, 1);
+        check(deadline == 121000, "auto exit starts countdown when ready");
+        check(UpdateAutoExitDeadline(deadline, 2000, delay, TRUE, -1) == deadline,
+              "auto exit keeps countdown while status unavailable");
+        check(UpdateAutoExitDeadline(0, 2000, delay, TRUE, -1) == 0,
+              "auto exit does not start while status unavailable");
+        check(UpdateAutoExitDeadline(deadline, 2000, delay, TRUE, 0) == 0,
+              "auto exit resets countdown when new work appears");
+        check(UpdateAutoExitDeadline(deadline, 2000, delay, FALSE, -1) == 0,
+              "auto exit cancels countdown when disabled");
+    }
 
     BYTE *b0 = (BYTE*)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     BYTE *b1 = (BYTE*)VirtualAlloc(NULL, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -710,20 +865,44 @@ int main(void) {
                                                 NULL, NULL, &si, &pi);
         if (spawned) CloseHandle(pi.hThread);
         BOOL found = FALSE;
+        BOOL watchFound = FALSE;
+        if (ProcWatchAvailable()) ProcWatchPoll(MatchDummyProc);
         if (spawned) {
             ULONGLONG end = GetTickCount64() + 1500;
             do {
                 int dn = FindProcesses(MatchDummyProc, fp, 64);
                 for (int i = 0; i < dn; i++) if (fp[i] == pi.dwProcessId) found = TRUE;
-                if (found) break;
+                if (ProcWatchAvailable()) {
+                    ProcWatchPoll(MatchDummyProc);
+                    DWORD wp[64];
+                    int wn = ProcWatchSnapshot(wp, NULL, 64);
+                    for (int i = 0; i < wn; i++) if (wp[i] == pi.dwProcessId) watchFound = TRUE;
+                }
+                if (found && (!ProcWatchAvailable() || watchFound)) break;
                 Sleep(10);
             } while (GetTickCount64() < end);
         }
         check(spawned && found, "FindProcesses detects new pid");
+        if (spawned && ProcWatchAvailable())
+            check(watchFound, "ProcWatch detects new pid");
         if (spawned) {
             TerminateProcess(pi.hProcess, 0);
             WaitForSingleObject(pi.hProcess, 1000);
             CloseHandle(pi.hProcess);
+            if (ProcWatchAvailable()) {
+                BOOL gone = FALSE;
+                ULONGLONG end = GetTickCount64() + 1000;
+                do {
+                    ProcWatchPoll(MatchDummyProc);
+                    DWORD wp[64];
+                    int wn = ProcWatchSnapshot(wp, NULL, 64);
+                    BOOL still = FALSE;
+                    for (int i = 0; i < wn; i++) if (wp[i] == pi.dwProcessId) still = TRUE;
+                    if (!still) { gone = TRUE; break; }
+                    Sleep(10);
+                } while (GetTickCount64() < end);
+                check(gone, "ProcWatch drops exited pid");
+            }
         }
         if (copied) DeleteFileW(dst);
     }

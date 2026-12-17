@@ -70,6 +70,15 @@
 #define IDM_AUTOSTART_TOGGLE 2105
 #define EXIT_AFTER_GAME_SECS 120
 
+// 自动退出倒计时：ready > 0 表示功能已验证，0 表示有未完成工作/无游戏（重置），
+// -1 表示状态暂时不可读（保持原倒计时）。来自 Splaser 2026-12-17 的修复。
+static ULONGLONG UpdateAutoExitDeadline(ULONGLONG deadline, ULONGLONG now, ULONGLONG delay,
+                                        BOOL enabled, int ready) {
+    if (!enabled || ready == 0) return 0;
+    if (ready > 0 && !deadline) return now + delay;
+    return deadline;
+}
+
 #define WM_TRAYICON  (WM_APP + 1)
 #define WM_APP_LOG   (WM_APP + 3)
 #define WM_SHOW_EXISTING (WM_APP + 4)
@@ -228,9 +237,13 @@ static int HasHashPairCluster(const unsigned char *buf, SIZE_T lo, SIZE_T hi,
 // 单个客户端进程的硬上限：启动 2 分钟后不再读写它的内存。
 // 唯一例外：patcher 启动时已在运行的进程，允许做一次只读状态重探测。
 #define PROC_MAX_MS 120000
-// 暴力档位单独设置：固定地址的一个 DWORD，不套 2 分钟进程上限。
-// 初始写入后继续等进世界那次钳回；钳回后补写成功，30 秒后再确认，
-// 仍为 2 就收手；期间再被钳回就再补写、再等 30 秒。
+// 暴力档位监视上限：进入世界时客户端会把档位钳回 1（通常约启动后 2 分钟），
+// 但不能为了等这次钳回无限期读取游戏内存。默认监视到进程启动后 120 秒，
+// 可在 [settings] violence_watch_secs 配置（0 = 关闭监视，最大 86400 秒）。
+#define VIOLENCE_WATCH_DEFAULT_SECS 120
+#define VIOLENCE_WATCH_MAX_SECS 86400
+// 暴力档位单独设置：固定地址的一个 DWORD，不套 2 分钟进程上限，
+// 但监视本身受上面可配置的上限约束。
 static FILETIME g_appStartFt;
 static BOOL ProcExistedBeforeApp(ULONGLONG procStartFt) {
     ULONGLONG app = ((ULONGLONG)g_appStartFt.dwHighDateTime << 32) | g_appStartFt.dwLowDateTime;
@@ -348,12 +361,11 @@ static const ClientMeta *MetaForKind(ClientKind k) {
     return NULL;
 }
 
-// 快速进程枚举：K32EnumProcesses 只取 PID 列表（单次系统调用约 20µs），
-// 而 NtQuerySystemInformation(SystemProcessInformation) 会为每个进程附带
-// 全部线程信息（本机 300+ 进程 / 7000+ 线程时单次约 5ms）。看门狗 25ms 一轮，
-// 空转就占掉约 0.2 个核（20 核机器上任务管理器显示 1%）。这里按 PID 快照
-// 维护「PID -> 映像名」缓存：每轮只比对新出现的 PID，只对新 PID 查一次
-// 映像名，空闲时几乎不消耗 CPU；稳态下与新进程的检测延迟不变（仍是本轮可见）。
+// 全量进程枚举：K32EnumProcesses 实测约 1.5ms/次（内核要复制全系统进程与线程
+// 信息，调用方注释里“20µs”的估计并不成立）。现在只用于旧系统回退和“打开战网”
+// 这种低频路径；看门狗热路径改用 NtGetNextProcess 增量枚举（见 ProcWatchPoll）。
+// 这里按 PID 快照维护「PID -> 映像名」缓存，避免每次全量枚举都为所有 PID 重新
+// OpenProcess 查映像名。
 typedef struct {
     DWORD pid;
     wchar_t name[64];
@@ -459,7 +471,7 @@ static int FindProcesses(BOOL (*match)(const wchar_t*), DWORD *pids, int max) {
 
 // 进程名缓存只保留「查到映像名」或「确定打不开」的 PID；查询瞬态失败不写缓存，
 // 下一轮重查，不会像旧的「只查一次名」方案那样在进程启动瞬间把 pid 永久漏掉。
-// 看门狗保持 25ms 轮询，PinOnce 内部按 active/节流去重，失败线程会被重试。
+// 这是回退/低频路径；看门狗见 ProcWatchPoll，PinOnce 内部仍按 active/节流去重。
 static int GetProcessPath(DWORD pid, wchar_t *buf, int cap);
 
 static ULONGLONG GetProcStartTime(DWORD pid) {
@@ -480,6 +492,216 @@ static int GetProcessPath(DWORD pid, wchar_t *buf, int cap) {
     BOOL ok = QueryFullProcessImageNameW(h, 0, buf, &sz);
     CloseHandle(h);
     return ok ? (int)sz : 0;
+}
+
+// ---------- 新进程监视（NtGetNextProcess 增量枚举） ----------
+// K32EnumProcesses 每轮都要由内核复制全系统的进程与线程信息，本机实测
+// 约 1.2~1.7ms；看门狗 25ms 一轮，空闲时就要占掉约 6% 单核。NtGetNextProcess
+// 可以从上一轮返回的进程句柄继续往后枚举，而新进程总是追加在进程列表尾部：
+// 空闲时每轮只是确认“没有更多”（微秒级），新进程检测延迟仍是 25ms。
+// 若系统没有这个导出（极旧 Windows），调用方回退到旧的 FindProcesses 轮询。
+#define PROC_WATCH_RIGHTS (PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE)
+#define PROC_WATCH_BUDGET 256
+#define PROC_NAME_PENDING_MAX 64
+#define PROC_NAME_RETRY_MAX 8
+#define NT_NO_MORE_ENTRIES ((LONG)0x8000001A)
+typedef LONG (NTAPI *NtGetNextProcessFn)(HANDLE, ACCESS_MASK, ULONG, ULONG, PHANDLE);
+typedef struct { DWORD pid; HANDLE h; ULONGLONG start; } WatchedProc;
+typedef struct { HANDLE h; int tries; } PendingName;
+static NtGetNextProcessFn g_ntNextProcess = NULL;
+static BOOL g_ntNextTried = FALSE;
+static HANDLE g_watchCursor = NULL;
+static WatchedProc g_watchProcs[MAX_PROC];
+static int g_watchProcN = 0;
+static PendingName g_watchPending[PROC_NAME_PENDING_MAX];
+static int g_watchPendingN = 0;
+static BOOL (*g_watchMatch)(const wchar_t*) = NULL;
+static CRITICAL_SECTION g_watchCS;
+static INIT_ONCE g_watchCsOnce = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK WatchCsInit(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&g_watchCS);
+    return TRUE;
+}
+static void ProcWatchResolve(void) {
+    if (g_ntNextTried) return;
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    if (nt) g_ntNextProcess = (NtGetNextProcessFn)(void*)GetProcAddress(nt, "NtGetNextProcess");
+    g_ntNextTried = TRUE;
+}
+static BOOL ProcWatchAvailable(void) {
+    ProcWatchResolve();
+    return g_ntNextProcess != NULL;
+}
+static BOOL ProcBaseNameFromHandle(HANDLE h, wchar_t *out, int cap) {
+    wchar_t path[1200];
+    DWORD sz = (DWORD)ARRAYSIZE(path);
+    if (!QueryFullProcessImageNameW(h, 0, path, &sz)) return FALSE;
+    const wchar_t *base = path;
+    for (const wchar_t *p = path; *p; p++)
+        if (*p == L'\\' || *p == L'/') base = p + 1;
+    wcsncpy(out, base, (size_t)cap - 1);
+    out[cap - 1] = 0;
+    return TRUE;
+}
+static ULONGLONG ProcStartFromHandle(HANDLE h) {
+    FILETIME ct, et, kt, ut;
+    if (!GetProcessTimes(h, &ct, &et, &kt, &ut)) return 0;
+    return ((ULONGLONG)ct.dwHighDateTime << 32) | ct.dwLowDateTime;
+}
+static void ProcWatchClosePendingLocked(int idx) {
+    CloseHandle(g_watchPending[idx].h);
+    g_watchPending[idx] = g_watchPending[--g_watchPendingN];
+}
+static void ProcWatchClearLocked(void) {
+    for (int i = 0; i < g_watchProcN; i++) CloseHandle(g_watchProcs[i].h);
+    g_watchProcN = 0;
+    for (int i = 0; i < g_watchPendingN; i++) CloseHandle(g_watchPending[i].h);
+    g_watchPendingN = 0;
+    if (g_watchCursor) {
+        CloseHandle(g_watchCursor);
+        g_watchCursor = NULL;
+    }
+}
+static void ProcWatchAddLocked(HANDLE h, DWORD pid, ULONGLONG start) {
+    for (int i = 0; i < g_watchProcN; i++) {
+        if (g_watchProcs[i].pid == pid && g_watchProcs[i].start == start) return;  // 从头重扫时已存在
+    }
+    HANDLE dup = NULL;
+    if (!DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS))
+        return;
+    // pid 被新进程复用：去掉旧记录（旧进程句柄会随之关闭）。
+    for (int i = 0; i < g_watchProcN; ) {
+        if (g_watchProcs[i].pid == pid) {
+            CloseHandle(g_watchProcs[i].h);
+            g_watchProcs[i] = g_watchProcs[--g_watchProcN];
+        } else {
+            i++;
+        }
+    }
+    if (g_watchProcN < MAX_PROC) {
+        g_watchProcs[g_watchProcN].pid = pid;
+        g_watchProcs[g_watchProcN].h = dup;
+        g_watchProcs[g_watchProcN].start = start;
+        g_watchProcN++;
+    } else {
+        CloseHandle(dup);
+    }
+}
+static void ProcWatchRememberNameLocked(HANDLE h) {
+    if (g_watchPendingN >= PROC_NAME_PENDING_MAX) return;
+    HANDLE dup = NULL;
+    if (!DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS))
+        return;
+    g_watchPending[g_watchPendingN].h = dup;
+    g_watchPending[g_watchPendingN].tries = 0;
+    g_watchPendingN++;
+}
+// 处理一个刚刚枚举到的进程句柄：按 match 匹配映像名并加入存活列表。
+static void ProcWatchInspect(HANDLE h, BOOL (*match)(const wchar_t*)) {
+    wchar_t name[64];
+    if (!ProcBaseNameFromHandle(h, name, ARRAYSIZE(name))) {
+        // 正在退出的进程常拿不到映像名；保存句柄重试几轮，避免刚启动的客户端
+        // 因一次瞬时失败被游标直接跨过。
+        EnterCriticalSection(&g_watchCS);
+        ProcWatchRememberNameLocked(h);
+        LeaveCriticalSection(&g_watchCS);
+        return;
+    }
+    if (!match || !match(name)) return;
+    DWORD pid = GetProcessId(h);
+    ULONGLONG start = ProcStartFromHandle(h);
+    if (!pid || !start) return;
+    EnterCriticalSection(&g_watchCS);
+    ProcWatchAddLocked(h, pid, start);
+    LeaveCriticalSection(&g_watchCS);
+}
+// 一次增量扫描：只检查游标之后新出现的进程，并把已退出的匹配进程从列表移除。
+// 看门狗单线程调用；selftest 里也用它验证增量检测。
+static void ProcWatchPoll(BOOL (*match)(const wchar_t*)) {
+    ProcWatchResolve();
+    if (!g_ntNextProcess) return;
+    InitOnceExecuteOnce(&g_watchCsOnce, WatchCsInit, NULL, NULL);
+    EnterCriticalSection(&g_watchCS);
+    if (match != g_watchMatch) {
+        ProcWatchClearLocked();
+        g_watchMatch = match;
+    }
+    // 上轮没取到名字的句柄：重试几轮；仍失败或已退出就丢弃。
+    for (int i = 0; i < g_watchPendingN; ) {
+        wchar_t name[64];
+        PendingName *p = &g_watchPending[i];
+        if (ProcBaseNameFromHandle(p->h, name, ARRAYSIZE(name))) {
+            if (match && match(name)) {
+                DWORD pid = GetProcessId(p->h);
+                ULONGLONG start = ProcStartFromHandle(p->h);
+                if (pid && start) ProcWatchAddLocked(p->h, pid, start);
+            }
+            ProcWatchClosePendingLocked(i);
+        } else if (WaitForSingleObject(p->h, 0) == WAIT_OBJECT_0 ||
+                   ++p->tries >= PROC_NAME_RETRY_MAX) {
+            ProcWatchClosePendingLocked(i);
+        } else {
+            i++;
+        }
+    }
+    for (int i = 0; i < g_watchProcN; ) {
+        if (WaitForSingleObject(g_watchProcs[i].h, 0) == WAIT_OBJECT_0) {
+            CloseHandle(g_watchProcs[i].h);
+            g_watchProcs[i] = g_watchProcs[--g_watchProcN];
+        } else {
+            i++;
+        }
+    }
+    LeaveCriticalSection(&g_watchCS);
+    // 游标进程退出后从头重建游标（只发生在游标对应的进程退出时）。
+    if (g_watchCursor && WaitForSingleObject(g_watchCursor, 0) == WAIT_OBJECT_0) {
+        CloseHandle(g_watchCursor);
+        g_watchCursor = NULL;
+    }
+    int budget = PROC_WATCH_BUDGET;
+    while (budget-- > 0) {
+        HANDLE next = NULL;
+        LONG st = g_ntNextProcess(g_watchCursor, PROC_WATCH_RIGHTS, 0, 0, &next);
+        if (st != 0) {
+            if (g_watchCursor && st != NT_NO_MORE_ENTRIES) {
+                // 游标异常（例如句柄失效）：清掉，下一轮从头重建。
+                CloseHandle(g_watchCursor);
+                g_watchCursor = NULL;
+            }
+            break;
+        }
+        if (g_watchCursor) CloseHandle(g_watchCursor);
+        g_watchCursor = next;
+        ProcWatchInspect(next, match);
+    }
+}
+// 当前匹配进程的快照（pid + 可选启动时间），供轮询/界面线程读取，不触发枚举。
+static int ProcWatchSnapshot(DWORD *pids, ULONGLONG *starts, int max) {
+    ProcWatchResolve();
+    if (!g_ntNextProcess) {
+        // 旧系统回退：沿用每次全量枚举。
+        int n = FindProcesses(IsWowName, pids, max);
+        if (starts) for (int i = 0; i < n; i++) starts[i] = GetProcStartTime(pids[i]);
+        return n;
+    }
+    InitOnceExecuteOnce(&g_watchCsOnce, WatchCsInit, NULL, NULL);
+    EnterCriticalSection(&g_watchCS);
+    for (int i = 0; i < g_watchProcN; ) {
+        if (WaitForSingleObject(g_watchProcs[i].h, 0) == WAIT_OBJECT_0) {
+            CloseHandle(g_watchProcs[i].h);
+            g_watchProcs[i] = g_watchProcs[--g_watchProcN];
+        } else {
+            i++;
+        }
+    }
+    int n = g_watchProcN < max ? g_watchProcN : max;
+    for (int i = 0; i < n; i++) {
+        pids[i] = g_watchProcs[i].pid;
+        if (starts) starts[i] = g_watchProcs[i].start;
+    }
+    LeaveCriticalSection(&g_watchCS);
+    return n;
 }
 
 static void PinLog(const char *fmt, ...);
@@ -1476,6 +1698,7 @@ static PVOID volatile g_savedIniPath[CK_NONE];
 static volatile BOOL g_injectAllowed = FALSE;
 static volatile BOOL g_injectManualOff = FALSE;  // 用户手动关闭注入后，不再弹出开启建议
 static volatile BOOL g_exitAfterGame = FALSE;    // 游戏正常运行后定时退出本程序
+static DWORD g_violenceWatchSecs = VIOLENCE_WATCH_DEFAULT_SECS; // 暴力档位最长监视秒数，0 = 不监视
 static ULONGLONG g_exitAt = 0;                   // 自动退出时间点；0 = 未安排
 // 慢机器（注入模式已开）上运行时界面表可能晚于 20 秒才建立：界面扫描窗口
 // 单独放宽。反和谐的默认值写入仍按 PATCH_ACTIVE_MS，出生窗口交给注入。
@@ -1667,6 +1890,15 @@ static void ResolveIniSources(void) {
 static BOOL ParseAppVersion(const wchar_t *s, int out[3]);
 static int CmpAppVersion(const int a[3], const int b[3]);
 
+static void SetViolenceWatchSecs(DWORD secs) {
+    if (secs <= VIOLENCE_WATCH_MAX_SECS) {
+        g_violenceWatchSecs = secs;
+    } else {
+        PinLog("ini ignore settings/violence_watch_secs=%lu (max %d)",
+               (unsigned long)secs, VIOLENCE_WATCH_MAX_SECS);
+    }
+}
+
 static void ApplyIniOffsetsRes(void) {
     for (int i = 0; i < INI_SECTION_COUNT; i++) {
         ClientOffsets *o = g_iniSections[i].off;
@@ -1692,6 +1924,8 @@ static void ApplyIniOffsetsRes(void) {
     }
     if (IniTryRes(L"settings", L"exit_after_game", TRUE, &v))
         g_exitAfterGame = v ? TRUE : FALSE;
+    if (IniTryRes(L"settings", L"violence_watch_secs", TRUE, &v))
+        SetViolenceWatchSecs(v);
 }
 static void ApplyIniOffsetsFile(const wchar_t *ini) {
     for (int i = 0; i < INI_SECTION_COUNT; i++) {
@@ -1718,6 +1952,8 @@ static void ApplyIniOffsetsFile(const wchar_t *ini) {
     }
     if (IniTryFile(ini, L"settings", L"exit_after_game", TRUE, &v))
         g_exitAfterGame = v ? TRUE : FALSE;
+    if (IniTryFile(ini, L"settings", L"violence_watch_secs", TRUE, &v))
+        SetViolenceWatchSecs(v);
 }
 
 static void IniReconcileOnUpdate(const wchar_t *path);
@@ -1739,6 +1975,7 @@ static void LoadOffsets(void) {
     PinLog("ini clients classic_era=%d anniversary=%d classic_titan=%d classic=%d (1=已配置)",
            OffReady(&g_offClassicEra), OffReady(&g_offAnniversary),
            OffReady(&g_offClassicTitan), OffReady(&g_offClassic));
+    PinLog("ini setting violence_watch_secs=%lu", (unsigned long)g_violenceWatchSecs);
     // [settings] 里的 inject 只在与当前 patcher 版本匹配时生效（ApplyIniOffsets* 已过滤）。
 }
 
@@ -1750,20 +1987,138 @@ static void LoadOffsets(void) {
 //   svc_value_off：svc 指针对象里的 overrideArchive 名 + 后面的 1.0/1/1 值字段
 typedef struct { DWORD va, size; } PeSection;
 
-static BOOL GetPeSection(HANDLE h, BYTE *base, const char *want, PeSection *out) {
+#define PE_MAX_SECTIONS 96
+typedef struct {
+    DWORD imageSize;
+    DWORD timeDateStamp;
+    WORD numberOfSections;
+    WORD sizeOfOptionalHeader;
+    IMAGE_SECTION_HEADER sections[PE_MAX_SECTIONS];
+} PeImage;
+
+// PE 头读取回调：rva 相对映像基址；文件读取时 rva 就是文件偏移（PE 头区是恒等的）。
+typedef BOOL (*PeReadFn)(void *ctx, DWORD rva, void *buf, DWORD len);
+
+static DWORD PeSectionLength(const IMAGE_SECTION_HEADER *s) {
+    return s->Misc.VirtualSize ? s->Misc.VirtualSize : s->SizeOfRawData;
+}
+
+// 解析并校验 PE32+ 头/节表。只保留校验必需的信息，任何越界、重叠、非 x64 都拒绝。
+static BOOL PeLoadImage(PeReadFn read, void *ctx, PeImage *out) {
     IMAGE_DOS_HEADER dos;
-    if (!ReadProcessMemory(h, base, &dos, sizeof(dos), NULL)) return FALSE;
-    if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0 || dos.e_lfanew > 0x1000) return FALSE;
-    BYTE hdr[4 + 20];
-    if (!ReadProcessMemory(h, base + dos.e_lfanew, hdr, sizeof(hdr), NULL)) return FALSE;
-    if (*(DWORD*)hdr != IMAGE_NT_SIGNATURE) return FALSE;
-    WORD num = *(WORD*)(hdr + 4 + 2);
-    WORD opt = *(WORD*)(hdr + 4 + 16);
-    if (!num || num > 64) return FALSE;
-    BYTE secs[64 * 40];
-    if (!ReadProcessMemory(h, base + dos.e_lfanew + 4 + 20 + opt, secs, num * 40, NULL)) return FALSE;
-    for (WORD i = 0; i < num; i++) {
-        IMAGE_SECTION_HEADER *s = (IMAGE_SECTION_HEADER*)(secs + i * 40);
+    IMAGE_FILE_HEADER fh;
+    IMAGE_OPTIONAL_HEADER64 opt;
+    DWORD ntRva, optRva, tableRva, tableSize, sig = 0;
+    if (!read || !ctx || !out) return FALSE;
+    memset(out, 0, sizeof(*out));
+    if (!read(ctx, 0, &dos, (DWORD)sizeof(dos))) return FALSE;
+    if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < (LONG)sizeof(dos) ||
+        dos.e_lfanew > 0x10000) return FALSE;
+    ntRva = (DWORD)dos.e_lfanew;
+    if (!read(ctx, ntRva, &sig, 4) || sig != IMAGE_NT_SIGNATURE) return FALSE;
+    if (!read(ctx, ntRva + 4, &fh, (DWORD)sizeof(fh))) return FALSE;
+    if (fh.Machine != IMAGE_FILE_MACHINE_AMD64 || !fh.NumberOfSections ||
+        fh.NumberOfSections > PE_MAX_SECTIONS ||
+        fh.SizeOfOptionalHeader < (WORD)sizeof(IMAGE_OPTIONAL_HEADER64)) return FALSE;
+    optRva = ntRva + 4 + (DWORD)sizeof(fh);
+    if (!read(ctx, optRva, &opt, (DWORD)sizeof(opt))) return FALSE;
+    if (opt.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC || !opt.SizeOfImage ||
+        !opt.SizeOfHeaders || opt.SizeOfHeaders > opt.SizeOfImage) return FALSE;
+    if (optRva + fh.SizeOfOptionalHeader > opt.SizeOfHeaders) return FALSE;
+    tableRva = optRva + fh.SizeOfOptionalHeader;
+    tableSize = (DWORD)fh.NumberOfSections * (DWORD)sizeof(IMAGE_SECTION_HEADER);
+    if (tableRva > opt.SizeOfHeaders || tableSize > opt.SizeOfHeaders - tableRva) return FALSE;
+    for (WORD i = 0; i < fh.NumberOfSections; i++) {
+        IMAGE_SECTION_HEADER *s = &out->sections[i];
+        DWORD len, start;
+        if (!read(ctx, tableRva + i * (DWORD)sizeof(*s), s, (DWORD)sizeof(*s))) return FALSE;
+        len = PeSectionLength(s);
+        if (!len) continue;
+        start = s->VirtualAddress;
+        if (start < opt.SizeOfHeaders || start >= opt.SizeOfImage ||
+            len > opt.SizeOfImage - start) return FALSE;
+    }
+    for (WORD i = 0; i < fh.NumberOfSections; i++) {
+        DWORD ia = out->sections[i].VirtualAddress;
+        DWORD il = PeSectionLength(&out->sections[i]);
+        if (!il) continue;
+        for (WORD j = i + 1; j < fh.NumberOfSections; j++) {
+            DWORD ja = out->sections[j].VirtualAddress;
+            DWORD jl = PeSectionLength(&out->sections[j]);
+            if (!jl) continue;
+            if (ia < ja + jl && ja < ia + il) return FALSE;
+        }
+    }
+    out->imageSize = opt.SizeOfImage;
+    out->timeDateStamp = fh.TimeDateStamp;
+    out->numberOfSections = fh.NumberOfSections;
+    out->sizeOfOptionalHeader = fh.SizeOfOptionalHeader;
+    return TRUE;
+}
+
+// 内存映像头与磁盘文件头必须指同一份映像：客户端会改写部分映射头字段，
+// 所以只比较稳定字段和完整节表（与 Splaser 的思路一致）。
+static BOOL PeSameImage(const PeImage *a, const PeImage *b) {
+    if (!a || !b) return FALSE;
+    if (a->imageSize != b->imageSize || a->timeDateStamp != b->timeDateStamp ||
+        a->numberOfSections != b->numberOfSections ||
+        a->sizeOfOptionalHeader != b->sizeOfOptionalHeader) return FALSE;
+    return memcmp(a->sections, b->sections,
+                  (size_t)a->numberOfSections * sizeof(IMAGE_SECTION_HEADER)) == 0;
+}
+
+static const IMAGE_SECTION_HEADER *PeFindSection(const PeImage *img, DWORD rva, DWORD len) {
+    if (!img) return NULL;
+    for (WORD i = 0; i < img->numberOfSections; i++) {
+        const IMAGE_SECTION_HEADER *s = &img->sections[i];
+        DWORD size = PeSectionLength(s);
+        if (!size || rva < s->VirtualAddress) continue;
+        DWORD off = rva - s->VirtualAddress;
+        if (off > size || len > size - off) continue;
+        return s;
+    }
+    return NULL;
+}
+
+static BOOL PeSectionHas(const IMAGE_SECTION_HEADER *s, DWORD required, DWORD forbidden) {
+    return s && (s->Characteristics & (required | forbidden)) == required;
+}
+
+typedef struct { HANDLE h; BYTE *base; } PeRemoteCtx;
+static BOOL PeReadRemote(void *ctx, DWORD rva, void *buf, DWORD len) {
+    PeRemoteCtx *r = (PeRemoteCtx*)ctx;
+    SIZE_T got = 0;
+    return ReadProcessMemory(r->h, r->base + rva, buf, len, &got) && got == len;
+}
+static BOOL PeLoadRemote(HANDLE h, BYTE *base, PeImage *out) {
+    PeRemoteCtx ctx = { h, base };
+    return PeLoadImage(PeReadRemote, &ctx, out);
+}
+
+typedef struct { FILE *file; } PeDiskCtx;
+static BOOL PeReadDisk(void *ctx, DWORD rva, void *buf, DWORD len) {
+    PeDiskCtx *d = (PeDiskCtx*)ctx;
+    if (_fseeki64(d->file, (__int64)rva, SEEK_SET) != 0) return FALSE;
+    return fread(buf, 1, len, d->file) == len;
+}
+static BOOL PeLoadDisk(const wchar_t *path, PeImage *out) {
+    FILE *f;
+    PeDiskCtx ctx;
+    BOOL ok;
+    if (!path || !path[0]) return FALSE;
+    f = _wfopen(path, L"rb");
+    if (!f) return FALSE;
+    ctx.file = f;
+    ok = PeLoadImage(PeReadDisk, &ctx, out);
+    fclose(f);
+    return ok;
+}
+
+static BOOL GetPeSection(HANDLE h, BYTE *base, const char *want, PeSection *out) {
+    PeImage img;
+    if (!PeLoadRemote(h, base, &img)) return FALSE;
+    for (WORD i = 0; i < img.numberOfSections; i++) {
+        const IMAGE_SECTION_HEADER *s = &img.sections[i];
         char name[9];
         memcpy(name, s->Name, 8);
         name[8] = 0;
@@ -1778,27 +2133,12 @@ static BOOL GetPeSection(HANDLE h, BYTE *base, const char *want, PeSection *out)
 
 // [rva, rva+len) 是否落在模块的可写 PE 节：1 是，0 否，-1 PE 头读不到（不确定）。
 static int RvaWritable(HANDLE h, BYTE *base, DWORD rva, DWORD len) {
-    IMAGE_DOS_HEADER dos;
-    if (!ReadProcessMemory(h, base, &dos, sizeof(dos), NULL)) return -1;
-    if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0 || dos.e_lfanew > 0x1000) return -1;
-    BYTE hdr[4 + 20];
-    if (!ReadProcessMemory(h, base + dos.e_lfanew, hdr, sizeof(hdr), NULL)) return -1;
-    if (*(DWORD*)hdr != IMAGE_NT_SIGNATURE) return -1;
-    WORD num = *(WORD*)(hdr + 4 + 2);
-    WORD opt = *(WORD*)(hdr + 4 + 16);
-    if (!num || num > 64) return -1;
-    BYTE secs[64 * 40];
-    if (!ReadProcessMemory(h, base + dos.e_lfanew + 4 + 20 + opt, secs, num * 40, NULL)) return -1;
-    for (WORD i = 0; i < num; i++) {
-        IMAGE_SECTION_HEADER *s = (IMAGE_SECTION_HEADER*)(secs + i * 40);
-        DWORD va = s->VirtualAddress;
-        DWORD vs = s->Misc.VirtualSize ? s->Misc.VirtualSize : s->SizeOfRawData;
-        if (rva < va) continue;
-        DWORD off = rva - va;
-        if (off > vs || len > vs - off) continue;
-        return (s->Characteristics & IMAGE_SCN_MEM_WRITE) ? 1 : 0;
-    }
-    return 0;
+    PeImage img;
+    const IMAGE_SECTION_HEADER *s;
+    if (!PeLoadRemote(h, base, &img)) return -1;
+    s = PeFindSection(&img, rva, len);
+    if (!s) return 0;
+    return (s->Characteristics & IMAGE_SCN_MEM_WRITE) ? 1 : 0;
 }
 
 static BYTE *ReadSection(HANDLE h, BYTE *base, const PeSection *s) {
@@ -1876,6 +2216,111 @@ static BOOL TryScanViolenceRva(HANDLE h, BYTE *base, DWORD *out) {
     return TRUE;
 }
 
+#define REG_SERVICE_DELTA 0xB8u
+#define REG_SIG_RANGE 0x200u
+#define REG_LEA_RANGE 0x400u
+
+// 校验默认值注册序列：sig 处必须是 sete bl，之后 0x200 字节内要有一条
+// mov [rip+disp], bl 且写入地址正好是 uncensor。仅查 3 字节签名太弱，
+// 版本变化或代码布局变化时可能恰好命中却把值写到了错误地址。
+static BOOL FindRegistrationStore(const BYTE *code, DWORD size, DWORD sigOff,
+                                  DWORD codeRva, DWORD uncensorRva) {
+    DWORD end;
+    if (!code || sigOff > size || size - sigOff < 3) return FALSE;
+    if (code[sigOff] != 0x0F || code[sigOff + 1] != 0x94 || code[sigOff + 2] != 0xC3) return FALSE;
+    end = sigOff + REG_SIG_RANGE;
+    if (end < sigOff || end > size) end = size;
+    for (DWORD k = sigOff + 3; k + 6 <= end; k++) {
+        int disp;
+        LONGLONG target;
+        if (code[k] != 0x88 || code[k + 1] != 0x1D) continue;
+        memcpy(&disp, code + k + 2, sizeof(disp));
+        target = (LONGLONG)codeRva + (LONGLONG)k + 6 + (LONGLONG)disp;
+        if (target == (LONGLONG)uncensorRva) return TRUE;
+    }
+    return FALSE;
+}
+
+// sig 之前 0x400 字节内必须存在一条 LEA reg, [rip+disp]，指向只读字符串
+// "overrideArchive"。这样 INI 里的 sig/uncensor 即使字节偶然对上，也不能
+// 脱离真正的注册逻辑单独通过校验。
+static BOOL HasArchiveReference(const PeImage *img, PeReadFn read, void *ctx,
+                                const BYTE *code, DWORD sigOff, DWORD codeRva) {
+    static const char archiveName[] = "overrideArchive";
+    for (DWORD p = 0; p + 7 <= sigOff; p++) {
+        int disp;
+        LONGLONG target;
+        const IMAGE_SECTION_HEADER *sec;
+        char got[sizeof(archiveName)];
+        if ((code[p] & 0xF8) != 0x48 || code[p + 1] != 0x8D || (code[p + 2] & 0xC7) != 0x05) continue;
+        memcpy(&disp, code + p + 3, sizeof(disp));
+        target = (LONGLONG)codeRva + (LONGLONG)p + 7 + (LONGLONG)disp;
+        if (target < 0 || target > 0xFFFFFFFFLL) continue;
+        sec = PeFindSection(img, (DWORD)target, (DWORD)sizeof(archiveName));
+        if (!PeSectionHas(sec, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_EXECUTE)) continue;
+        if (!read(ctx, (DWORD)target, got, (DWORD)sizeof(got))) continue;
+        if (memcmp(got, archiveName, sizeof(archiveName)) == 0) return TRUE;
+    }
+    return FALSE;
+}
+
+// 对配置里的偏移做完整校验：PE 节区权限/边界、sete+store 目标、字符串引用，
+// 以及默认值字节只能是 0/1。Splaser 的 ValidateConfiguredOffsets 移植到 C 版本。
+static BOOL ValidateConfiguredOffsetsImage(const PeImage *img, PeReadFn read, void *ctx,
+                                           const ClientOffsets *off) {
+    BYTE code[REG_LEA_RANGE + REG_SIG_RANGE + 6];
+    const IMAGE_SECTION_HEADER *sigSec, *uncSec, *svcSec;
+    DWORD secStart, secSize, secEnd, winStart, winEnd, winSize, sigOff;
+    ULONGLONG end64;
+    BYTE current = 0;
+    if (!img || !read || !ctx || !off) return FALSE;
+    if (!off->sig_rva || !off->uncensor_rva || !off->svc_rva) return FALSE;
+    if (off->uncensor_rva < REG_SERVICE_DELTA ||
+        off->uncensor_rva - REG_SERVICE_DELTA != off->svc_rva) return FALSE;
+    if (off->svc_rva % sizeof(ULONGLONG) != 0) return FALSE;
+    sigSec = PeFindSection(img, off->sig_rva, 3);
+    uncSec = PeFindSection(img, off->uncensor_rva, 1);
+    svcSec = PeFindSection(img, off->svc_rva, (DWORD)sizeof(ULONGLONG));
+    if (!PeSectionHas(sigSec, IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ,
+                      IMAGE_SCN_MEM_WRITE)) return FALSE;
+    if (!PeSectionHas(uncSec, IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE,
+                      IMAGE_SCN_MEM_EXECUTE)) return FALSE;
+    if (!svcSec || svcSec != uncSec) return FALSE;
+    if (!read(ctx, off->uncensor_rva, &current, 1) || current > 1) return FALSE;
+    secStart = sigSec->VirtualAddress;
+    secSize = PeSectionLength(sigSec);
+    secEnd = secStart + secSize;
+    winStart = off->sig_rva > REG_LEA_RANGE ? off->sig_rva - REG_LEA_RANGE : 0;
+    if (winStart < secStart) winStart = secStart;
+    end64 = (ULONGLONG)off->sig_rva + REG_SIG_RANGE + 6;
+    winEnd = end64 > secEnd ? secEnd : (DWORD)end64;
+    if (winEnd <= winStart) return FALSE;
+    winSize = winEnd - winStart;
+    if (winSize > (DWORD)sizeof(code)) return FALSE;
+    if (!read(ctx, winStart, code, winSize)) return FALSE;
+    sigOff = off->sig_rva - winStart;
+    if (!FindRegistrationStore(code, winSize, sigOff, winStart, off->uncensor_rva)) return FALSE;
+    if (!HasArchiveReference(img, read, ctx, code, sigOff, winStart)) return FALSE;
+    return TRUE;
+}
+
+// 扫描候选的接受条件：地址必须落在正确的节区，且当前默认值只能是 0/1。
+static BOOL AcceptRegistration(HANDLE h, BYTE *base, DWORD sigRva, DWORD uncRva) {
+    PeImage img;
+    const IMAGE_SECTION_HEADER *sigSec, *uncSec;
+    BYTE value = 0;
+    SIZE_T got = 0;
+    if (!PeLoadRemote(h, base, &img)) return FALSE;
+    sigSec = PeFindSection(&img, sigRva, 3);
+    uncSec = PeFindSection(&img, uncRva, 1);
+    if (!PeSectionHas(sigSec, IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ,
+                      IMAGE_SCN_MEM_WRITE)) return FALSE;
+    if (!PeSectionHas(uncSec, IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE,
+                      IMAGE_SCN_MEM_EXECUTE)) return FALSE;
+    if (!ReadProcessMemory(h, base + uncRva, &value, 1, &got) || got != 1) return FALSE;
+    return value <= 1;
+}
+
 #define CT_CAP (1u << 22)
 static SIZE_T ReadObjPrefix(HANDLE h, ULONGLONG addr, BYTE *buf, SIZE_T cap);
 static BOOL ObjHasName(HANDLE h, const BYTE *buf, SIZE_T got);
@@ -1931,9 +2376,14 @@ static BOOL ScanWowOffsets(HANDLE h, BYTE *base, ClientOffsets *out) {
             if (after > text.size) after = text.size;
             for (DWORD k = i + j + 3; k + 6 <= after; k++) {
                 if (tx[k] != 0x88 || tx[k + 1] != 0x1D) continue;
-                int d2 = *(int*)(tx + k + 2);
-                sigRva = text.va + i + j;
-                uncRva = (text.va + k) + 6 + d2;
+                int d2;
+                DWORD csig, cunc;
+                memcpy(&d2, tx + k + 2, sizeof(d2));
+                csig = text.va + i + j;
+                cunc = (text.va + k) + 6 + (DWORD)d2;
+                if (!AcceptRegistration(h, base, csig, cunc)) continue;
+                sigRva = csig;
+                uncRva = cunc;
                 break;
             }
             if (sigRva) break;
@@ -2454,6 +2904,20 @@ static ULONGLONG ProcAgeMsFromFt(ULONGLONG startFt) {
     return now > startFt ? (now - startFt) / 10000 : 0;
 }
 
+// 暴力档位监视的截止时刻：从进程启动时刻算起，最多 watchMs 毫秒。
+static ULONGLONG ViolenceWatchEndTick(ULONGLONG nowTick, ULONGLONG procAgeMs, ULONGLONG watchMs) {
+    ULONGLONG left = procAgeMs < watchMs ? watchMs - procAgeMs : 0;
+    return nowTick + left;
+}
+
+// 下一轮等待时长；若会越过截止时刻，就只等到截止时刻为止（返回 0 表示已超时）。
+static DWORD ViolenceWatchWaitMs(BOOL fixed, ULONGLONG nowTick, ULONGLONG endTick) {
+    ULONGLONG wait = fixed ? 30000ULL : 5000ULL;
+    if (endTick <= nowTick) return 0;
+    if (wait > endTick - nowTick) wait = endTick - nowTick;
+    return (DWORD)wait;
+}
+
 // 扫描一个 1KB 节点；命中描述符时按 verifyOnly 写/验。返回是否命中。
 static BOOL AnchorScanNode(HANDLE h, const BYTE *buf, SIZE_T size, int target, BOOL verifyOnly,
                            int *w, int *v, int *f, int *u) {
@@ -2769,6 +3233,8 @@ static BOOL IniWriteSettingsEx(const wchar_t *path, BOOL injectOn, BOOL exitOn, 
     o += (size_t)snprintf(out + o, cap - o, "inject = %d%s", injectOn ? 1 : 0, nl);
     if (writeVer) o += (size_t)snprintf(out + o, cap - o, "inject_ver = %s%s", verA, nl);
     o += (size_t)snprintf(out + o, cap - o, "exit_after_game = %d%s", exitOn ? 1 : 0, nl);
+    o += (size_t)snprintf(out + o, cap - o, "violence_watch_secs = %lu%s",
+                          (unsigned long)g_violenceWatchSecs, nl);
     o += (size_t)snprintf(out + o, cap - o, "app_ver = %s%s", verA, nl);
     o += (size_t)snprintf(out + o, cap - o, "%s", nl);
 
@@ -2945,9 +3411,11 @@ static void IniReconcileOnUpdate(const wchar_t *path) {
     if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return;
 
     wchar_t appVer[64] = L"", injVer[64] = L"";
-    DWORD inj = 0, exitg = 0;
+    DWORD inj = 0, exitg = 0, watchg = 0;
     BOOL haveInj = IniTryFile(path, L"settings", L"inject", TRUE, &inj);
     BOOL haveExit = IniTryFile(path, L"settings", L"exit_after_game", TRUE, &exitg);
+    BOOL haveWatch = IniTryFile(path, L"settings", L"violence_watch_secs", TRUE, &watchg) &&
+                     watchg <= VIOLENCE_WATCH_MAX_SECS;
     BOOL haveInjVer = IniGetString(path, L"settings", L"inject_ver", injVer, 64);
 
     // app_ver / inject_ver 都必须能解析成 patcher 版本。记录版本比当前新 =
@@ -3062,6 +3530,8 @@ static void IniReconcileOnUpdate(const wchar_t *path) {
                           (haveInj && inj && injVerValid) ? 1 : 0, nl);
     if (injVerValid) o += (size_t)snprintf(out + o, cap - o, "inject_ver = %s%s", verA, nl);
     o += (size_t)snprintf(out + o, cap - o, "exit_after_game = %d%s", (haveExit && exitg) ? 1 : 0, nl);
+    o += (size_t)snprintf(out + o, cap - o, "violence_watch_secs = %lu%s",
+                          (unsigned long)(haveWatch ? watchg : g_violenceWatchSecs), nl);
     o += (size_t)snprintf(out + o, cap - o, "app_ver = %s%s", verA, nl);
     o += (size_t)snprintf(out + o, cap - o, "%s", nl);
 
@@ -3146,10 +3616,23 @@ static void IniReconcileOnUpdate(const wchar_t *path) {
 static BOOL ScanAndSaveOffsets(HANDLE h, BYTE *base, ClientKind kind, const wchar_t *path, BOOL havePath, ClientOffsets *off, BOOL *saved) {
     ClientOffsets sc;
     BOOL scanOk = FALSE;
+    BOOL haveDiskPe;
+    BOOL peFailLogged = FALSE;
+    PeImage diskPe;
     if (saved) *saved = FALSE;
+    // 磁盘 EXE 头和内存映像节表必须一致，避免在错误/被改写的映射上扫描。
+    // 文件读不到时不阻塞扫描；内存映像本身的 PE 结构仍会在读取时校验。
+    haveDiskPe = havePath && PeLoadDisk(path, &diskPe);
     ULONGLONG scanEnd = GetTickCount64() + 5000;
     while (!scanOk && GetTickCount64() < scanEnd) {
-        scanOk = ScanWowOffsets(h, base, &sc);
+        PeImage memPe;
+        BOOL peOk = PeLoadRemote(h, base, &memPe) &&
+                    (!haveDiskPe || PeSameImage(&memPe, &diskPe));
+        if (peOk) scanOk = ScanWowOffsets(h, base, &sc);
+        else if (!peFailLogged) {
+            peFailLogged = TRUE;
+            PinLog("scan: pe validation failed kind=%d pid=%lu", (int)kind, (unsigned long)GetProcessId(h));
+        }
         if (!scanOk) {
             if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) break;
             Sleep(100);
@@ -3783,23 +4266,31 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
             return 0;
         }
     }
-    // 版本保护：注册代码处应为 sete bl (0F 94 C3)。.text 在启动早期是加密的
-    // （实测约 190ms 才解密，期间还会短暂不可读），不能只查一瞬间：
-    // 轮询到解密后再校验。exe 版本变了（更新或回退）直接重扫。
+    // 版本与结构保护：PE 内存映像要与磁盘头一致，注册序列（sete bl + 指向
+    // 默认值的 store + overrideArchive 字符串引用）全部通过校验才使用配置偏移。
+    // .text 在启动早期是加密的（实测约 190ms 才解密，期间还会短暂不可读），
+    // 不能只查一瞬间：轮询到解密后再校验。exe 版本变了（更新或回退）直接重扫。
     {
-        DWORD sigRva = off->sig_rva;
         BOOL ok = FALSE;
+        PeImage diskPe;
+        PeImage memPe;
+        PeRemoteCtx peCtx;
+        BOOL haveDiskPe = havePath && PeLoadDisk(path, &diskPe);
+        peCtx.h = h;
+        peCtx.base = base;
         ULONGLONG sigEnd = GetTickCount64() + 2500;
         while (GetTickCount64() < sigEnd) {
-            unsigned char sig[3] = { 0 };
-            SIZE_T got = 0;
-            if (ReadProcessMemory(h, base + sigRva, sig, 3, &got) && got == 3 &&
-                sig[0] == 0x0F && sig[1] == 0x94 && sig[2] == 0xC3) {
+            if (PeLoadRemote(h, base, &memPe) &&
+                (!haveDiskPe || PeSameImage(&memPe, &diskPe)) &&
+                ValidateConfiguredOffsetsImage(&memPe, PeReadRemote, &peCtx, off)) {
                 ok = TRUE;
                 break;
             }
             if (WaitForSingleObject(h, 10) == WAIT_OBJECT_0) break;
         }
+        if (!ok)
+            PinLog("offset validation failed pid=%lu kind=%d%s", (unsigned long)pid, (int)kind,
+                   buildChanged ? " (build changed)" : "");
         if (buildChanged || !ok) {
             // 客户端版本变化或偏移失效：自动重扫新版本并写回 ini（自更新开着时会走到）。
             PinLog("rescan begin kind=%d pid=%lu%s", (int)kind, (unsigned long)pid,
@@ -4147,37 +4638,55 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
             VerifySetViolence(pid, vRead ? 2 : 3);
         }
         // 进世界时客户端会重新加载账户 CVar，把档位钳回 1（实测约启动后
-        // 2 分钟）。每 5 秒看一眼，复查 2 分钟；进世界后档位就稳定了。
+        // 2 分钟）。每 5 秒看一眼，监视时长由 [settings] violence_watch_secs
+        // 控制（默认 120 秒，0 = 关闭），避免长时间停留在角色选择界面时
+        // 持续读取游戏内存。
         LONG vMiss = 0;
         // 初始值 2 不算“固定”：继续每 5 秒看到进世界那次钳回；
         // 补写成功后等 30 秒再确认，仍为 2 就停止暴力操作。
         BOOL vFixed = FALSE;
-        while (g_thrRunning) {
-            DWORD w = WaitForSingleObject(h, vFixed ? 30000 : 5000);
-            if (w == WAIT_OBJECT_0) break;
-            if (w == WAIT_FAILED && ++vMiss > 5) break;
-            if (!g_thrRunning) break;
-            DWORD vNow = 0;
-            if (!ReadProcessMemory(h, base + vRva, &vNow, 4, NULL)) {
-                if (++vMiss > 5) break;
-                continue;
+        BOOL vTimedOut = FALSE;
+        if (g_violenceWatchSecs) {
+            ULONGLONG watchMs = (ULONGLONG)g_violenceWatchSecs * 1000ULL;
+            ULONGLONG watchEnd = ViolenceWatchEndTick(GetTickCount64(),
+                                                      ProcAgeMsFromFt(GetProcStartTime(pid)), watchMs);
+            while (g_thrRunning) {
+                DWORD wait = ViolenceWatchWaitMs(vFixed, GetTickCount64(), watchEnd);
+                if (!wait) { vTimedOut = TRUE; break; }
+                DWORD w = WaitForSingleObject(h, wait);
+                if (w == WAIT_OBJECT_0) break;
+                if (w == WAIT_FAILED && ++vMiss > 5) break;
+                if (!g_thrRunning) break;
+                if (GetTickCount64() >= watchEnd) { vTimedOut = TRUE; break; }
+                DWORD vNow = 0;
+                if (!ReadProcessMemory(h, base + vRva, &vNow, 4, NULL)) {
+                    if (++vMiss > 5) break;
+                    continue;
+                }
+                vMiss = 0;
+                if (vNow == 2) {
+                    if (vFixed) break;  // 补写后 30 秒不变：不再操作
+                    continue;           // 还没出现过钳回：继续等
+                }
+                DWORD vOld = vNow;
+                if (!WriteFast(h, base + vRva, &vVal, sizeof(vVal))) {
+                    VerifySetViolence(pid, 3);
+                    continue;
+                }
+                vWrites++;
+                BOOL vOk = ReadProcessMemory(h, base + vRva, &vNow, 4, NULL) != 0;
+                VerifySetViolence(pid, vOk ? (vNow == 2 ? 1 : 2) : 3);
+                PinLog("violence relock pid=%lu old=%lu now=%lu writes=%ld",
+                       (unsigned long)pid, (unsigned long)vOld, (unsigned long)vNow, (long)vWrites);
+                if (vOk && vNow == 2) vFixed = TRUE;  // 30 秒后再确认
             }
-            vMiss = 0;
-            if (vNow == 2) {
-                if (vFixed) break;  // 补写后 30 秒不变：不再操作
-                continue;           // 还没出现过钳回：继续等
-            }
-            DWORD vOld = vNow;
-            if (!WriteFast(h, base + vRva, &vVal, sizeof(vVal))) {
-                VerifySetViolence(pid, 3);
-                continue;
-            }
-            vWrites++;
-            BOOL vOk = ReadProcessMemory(h, base + vRva, &vNow, 4, NULL) != 0;
-            VerifySetViolence(pid, vOk ? (vNow == 2 ? 1 : 2) : 3);
-            PinLog("violence relock pid=%lu old=%lu now=%lu writes=%ld",
-                   (unsigned long)pid, (unsigned long)vOld, (unsigned long)vNow, (long)vWrites);
-            if (vOk && vNow == 2) vFixed = TRUE;  // 30 秒后再确认
+            if (vTimedOut)
+                PinLog("violence watch timeout pid=%lu age=%llums writes=%ld",
+                       (unsigned long)pid,
+                       (unsigned long long)ProcAgeMsFromFt(GetProcStartTime(pid)),
+                       (long)vWrites);
+        } else {
+            PinLog("violence watch disabled pid=%lu", (unsigned long)pid);
         }
         PinLog("violence pid=%lu final writes=%ld", (unsigned long)pid, (long)vWrites);
     } else {
@@ -4218,9 +4727,8 @@ static void PrunePinPids(void) {
 static void ShowIniSaveWarn(void) {
     PostToast(TOAST_INI_WARN);
 }
-static BOOL PinOnce(DWORD pid) {
+static BOOL PinOnceWithStart(DWORD pid, ULONGLONG st) {
     // 按 pid + 进程启动时间去重：pid 复用时新进程仍会被重新锁定
-    ULONGLONG st = GetProcStartTime(pid);
     if (!st) return FALSE;  // 拿不到启动时间（刚退出/权限不足）：下一轮再看，避免 0 与有效值不匹配导致重复 pin
     FILETIME nft; GetSystemTimeAsFileTime(&nft);
     ULONGLONG nnow = ((ULONGLONG)nft.dwHighDateTime << 32) | nft.dwLowDateTime;
@@ -4280,19 +4788,37 @@ static BOOL PinOnce(DWORD pid) {
     LeaveCriticalSection(&g_pinCS);
     return FALSE;
 }
+static BOOL PinOnce(DWORD pid) {
+    return PinOnceWithStart(pid, GetProcStartTime(pid));
+}
 
 static DWORD WINAPI UncensorWatchThread(LPVOID) {
     // HIGHEST 足够；监视线程不能和写线程一起用 TIME_CRITICAL，否则系统线程被饿死
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    ProcWatchResolve();
+    int pruneTick = 0;
     while (g_thrRunning) {
-        PrunePinPids();
-        DWORD pids[16];
-        // 每轮 PID 快照比对（见 FindProcessesFast）：只有新 PID 才查映像名，
-        // 查询瞬态失败不入缓存、下一轮重查，不会漏掉刚启动的客户端；
-        // PinOnce 内部按 active/节流去重，失败线程会被重试。
-        int n = FindProcesses(IsWowName, pids, 16);
-        for (int i = 0; i < n; i++) {
-            PinOnce(pids[i]);
+        if (ProcWatchAvailable()) {
+            // 增量枚举：只检查上一轮之后新出现的进程（见 ProcWatchPoll）。
+            ProcWatchPoll(IsWowName);
+            DWORD pids[MAX_PROC];
+            ULONGLONG starts[MAX_PROC];
+            int n = ProcWatchSnapshot(pids, starts, MAX_PROC);
+            for (int i = 0; i < n; i++) {
+                // PinOnceWithStart 直接使用快照里的启动时间，不再每轮 OpenProcess。
+                PinOnceWithStart(pids[i], starts[i]);
+            }
+        } else {
+            DWORD pids[16];
+            int n = FindProcesses(IsWowName, pids, 16);
+            for (int i = 0; i < n; i++) {
+                PinOnce(pids[i]);
+            }
+        }
+        // 已退出的 pin 记录晚 250ms 清理即可；不必每 25ms 对每个客户端 OpenProcess。
+        if (++pruneTick >= 10) {
+            pruneTick = 0;
+            PrunePinPids();
         }
         Sleep(25);  // 25ms 轮询：Wow 启动 ~759ms 就要注册默认值，需要尽快 pin
     }
@@ -4312,8 +4838,10 @@ static void ResetTarget(int slot, DWORD pid, ULONGLONG st) {
 static void PatchAll(void) {
     EnterCriticalSection(&g_patchCS);
     DWORD all[16];
-    int na = FindProcesses(IsWowName, all, 16);
+    ULONGLONG allSt[16];
+    int na = ProcWatchSnapshot(all, allSt, 16);
     DWORD pids[16];
+    ULONGLONG pSt[16];
     int n = 0;
     // 界面修复只针对正式服（_retail_），且载入界面跟着语言走：textLocale=zhCN 才修。
     // 美服简体客户端同样是 7.0 载入图，也需要修复；非 zhCN 正式服只做反和谐。
@@ -4324,7 +4852,9 @@ static void PatchAll(void) {
         if (!known)
             for (int j = 0; j < g_doneN; j++) if (g_done[j] == all[i]) { known = TRUE; break; }
         if (known) {
-            pids[n++] = all[i];
+            pids[n] = all[i];
+            pSt[n] = allSt[i];
+            n++;
             continue;
         }
         wchar_t path[1024];
@@ -4343,7 +4873,9 @@ static void PatchAll(void) {
                 continue;
             }
         }
-        pids[n++] = all[i];
+        pids[n] = all[i];
+        pSt[n] = allSt[i];
+        n++;
     }
     if (n == 0) { g_gameRunning = (na > 0); g_targetCount = 0; g_doneN = 0; LeaveCriticalSection(&g_patchCS); return; }
     g_gameRunning = TRUE;
@@ -4362,7 +4894,7 @@ static void PatchAll(void) {
     }
     g_doneN = w;
     for (int i = 0; i < n; i++) {
-        ULONGLONG st = GetProcStartTime(pids[i]);
+        ULONGLONG st = pSt[i];
         // 超过补丁窗口的客户端：不再写，直接放手（注入模式下界面扫描窗口
         // 更宽，窗口内的进程仍留给下面的扫描轮转）。
         // （重启 patcher 时已在游戏中的进程就属于这一类。）
@@ -4417,11 +4949,11 @@ static void PatchAll(void) {
                 LogMsg(L"检测到游戏进程 (PID %lu)", (unsigned long)pids[i]);
                 ResetTarget(g_targetCount, pids[i], st);
                 g_targetCount++;
-                PinOnce(pids[i]);
+                PinOnceWithStart(pids[i], st);
             }
         } else if (g_targets[j].startTime != st) {
             ResetTarget(j, pids[i], st);
-            PinOnce(pids[i]);
+            PinOnceWithStart(pids[i], st);
             for (int d = 0; d < g_doneN; d++) if (g_done[d] == pids[i]) { g_done[d] = g_done[--g_doneN]; break; }
         }
     }
@@ -4585,7 +5117,7 @@ static void BuildLatestClientStatus(wchar_t *out, int cap, COLORREF *outColor, B
 
     // 只统计仍在运行的客户端，避免已退出进程的旧记录让单人客户端被当成多开。
     DWORD livePids[MAX_PROC];
-    int liveN = FindProcesses(IsWowName, livePids, MAX_PROC);
+    int liveN = ProcWatchSnapshot(livePids, NULL, MAX_PROC);
     if (liveN == 0) {
         // 游戏进程全部退出：状态回到等待，不再保留上一局的和谐状态。
         g_gameRunning = FALSE;
@@ -4764,11 +5296,24 @@ static void UpdateUI(void) {
         SetTimer(g_hwnd, TIMER_CLOSE, 200, NULL);
         InvalidateRect(g_btnStart, NULL, FALSE);
     }
-    // 自动退出：从本局“游戏功能已验证”开始计时，给多开留固定窗口；到点直接退出。
-    if (g_exitAfterGame && g_gameRunning && g_clientSettled && !g_exitAt) {
-        g_exitAt = GetTickCount64() + (ULONGLONG)EXIT_AFTER_GAME_SECS * 1000;
-        SetTimer(g_hwnd, TIMER_EXIT, 1000, NULL);
-        PinLog("auto exit scheduled %ds after game ok", EXIT_AFTER_GAME_SECS);
+    // 自动退出：从本局“游戏功能已验证”开始计时；有新的客户端/工作未完成时
+    // 重置倒计时，避免多开时在客户端还没处理完就退出。
+    {
+        ULONGLONG next = UpdateAutoExitDeadline(g_exitAt, GetTickCount64(),
+                                                (ULONGLONG)EXIT_AFTER_GAME_SECS * 1000ULL,
+                                                g_exitAfterGame,
+                                                (g_gameRunning && g_clientSettled) ? 1 : 0);
+        if (next != g_exitAt) {
+            if (next) {
+                g_exitAt = next;
+                SetTimer(g_hwnd, TIMER_EXIT, 1000, NULL);
+                PinLog("auto exit scheduled %ds after game ok", EXIT_AFTER_GAME_SECS);
+            } else {
+                g_exitAt = 0;
+                KillTimer(g_hwnd, TIMER_EXIT);
+                PinLog("auto exit countdown reset");
+            }
+        }
     }
 }
 
@@ -6188,6 +6733,12 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (GetTickCount64() >= g_exitAt) {
+                if (!g_gameRunning || !g_clientSettled) {
+                    g_exitAt = 0;
+                    KillTimer(g_hwnd, TIMER_EXIT);
+                    PinLog("auto exit countdown reset");
+                    return 0;
+                }
                 LogMsg(L"游戏正常运行满 2 分钟，自动退出");
                 DestroyWindow(g_hwnd);
             }
@@ -6380,6 +6931,7 @@ static BOOL HasTrayArg(LPCWSTR cmdLine) {
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int) {
     GetSystemTimeAsFileTime(&g_appStartFt);
+    ProcWatchResolve();  // 启动线程前先解析 ntdll 导出，避免多线程首次初始化竞争
     g_startHidden = HasTrayArg(cmdLine);
     // 单实例：第二次启动只把已有窗口叫出来，避免多个实例同时写游戏内存。
     HANDLE instMutex = CreateMutexW(NULL, TRUE, L"Local\\CNWoWPatcher_SingleInstance");
