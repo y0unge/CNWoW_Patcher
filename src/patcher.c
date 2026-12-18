@@ -569,6 +569,7 @@ static int GetProcessPath(DWORD pid, wchar_t *buf, int cap) {
 #define PROC_WATCH_BUDGET 256
 #define PROC_NAME_PENDING_MAX 64
 #define PROC_NAME_RETRY_MAX 8
+#define PROC_CURSOR_TRAIL 32
 #define NT_NO_MORE_ENTRIES ((LONG)0x8000001A)
 typedef LONG (NTAPI *NtGetNextProcessFn)(HANDLE, ACCESS_MASK, ULONG, ULONG, PHANDLE);
 typedef struct { DWORD pid; HANDLE h; ULONGLONG start; } WatchedProc;
@@ -576,6 +577,10 @@ typedef struct { HANDLE h; int tries; } PendingName;
 static NtGetNextProcessFn g_ntNextProcess = NULL;
 static BOOL g_ntNextTried = FALSE;
 static HANDLE g_watchCursor = NULL;
+// 进程枚举游标的历史句柄。最后一个进程经常是刚启动的短命进程；它退出后
+// 退回到最近仍存活的旧游标继续向后枚举，避免每次从头全量扫描所有进程。
+static HANDLE g_watchTrail[PROC_CURSOR_TRAIL];
+static int g_watchTrailN = 0;
 static WatchedProc g_watchProcs[MAX_PROC];
 static int g_watchProcN = 0;
 static PendingName g_watchPending[PROC_NAME_PENDING_MAX];
@@ -614,6 +619,32 @@ static ULONGLONG ProcStartFromHandle(HANDLE h) {
     if (!GetProcessTimes(h, &ct, &et, &kt, &ut)) return 0;
     return ((ULONGLONG)ct.dwHighDateTime << 32) | ct.dwLowDateTime;
 }
+static void ProcWatchTrailPush(HANDLE h) {
+    if (!h) return;
+    if (g_watchTrailN >= PROC_CURSOR_TRAIL) {
+        CloseHandle(g_watchTrail[0]);
+        memmove(&g_watchTrail[0], &g_watchTrail[1],
+                sizeof(HANDLE) * (PROC_CURSOR_TRAIL - 1));
+        g_watchTrailN = PROC_CURSOR_TRAIL - 1;
+    }
+    g_watchTrail[g_watchTrailN++] = h;
+}
+// 当前游标进程退出/失效时，退回到最近仍存活的旧游标；没有可用旧游标才从头重建。
+static void ProcWatchDropCursor(void) {
+    if (g_watchCursor) {
+        CloseHandle(g_watchCursor);
+        g_watchCursor = NULL;
+    }
+    while (g_watchTrailN > 0) {
+        HANDLE h = g_watchTrail[--g_watchTrailN];
+        if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) {
+            CloseHandle(h);
+            continue;
+        }
+        g_watchCursor = h;
+        break;
+    }
+}
 static void ProcWatchClosePendingLocked(int idx) {
     CloseHandle(g_watchPending[idx].h);
     g_watchPending[idx] = g_watchPending[--g_watchPendingN];
@@ -623,6 +654,8 @@ static void ProcWatchClearLocked(void) {
     g_watchProcN = 0;
     for (int i = 0; i < g_watchPendingN; i++) CloseHandle(g_watchPending[i].h);
     g_watchPendingN = 0;
+    for (int i = 0; i < g_watchTrailN; i++) CloseHandle(g_watchTrail[i]);
+    g_watchTrailN = 0;
     if (g_watchCursor) {
         CloseHandle(g_watchCursor);
         g_watchCursor = NULL;
@@ -719,24 +752,22 @@ static void ProcWatchPoll(BOOL (*match)(const wchar_t*)) {
         }
     }
     LeaveCriticalSection(&g_watchCS);
-    // 游标进程退出后从头重建游标（只发生在游标对应的进程退出时）。
-    if (g_watchCursor && WaitForSingleObject(g_watchCursor, 0) == WAIT_OBJECT_0) {
-        CloseHandle(g_watchCursor);
-        g_watchCursor = NULL;
-    }
+    // 游标进程退出时退回最近存活的旧游标（没有才从头重建），
+    // 避免把“尾部的临时进程退出”放大成一次全进程扫描。
+    if (g_watchCursor && WaitForSingleObject(g_watchCursor, 0) == WAIT_OBJECT_0)
+        ProcWatchDropCursor();
     int budget = PROC_WATCH_BUDGET;
     while (budget-- > 0) {
         HANDLE next = NULL;
         LONG st = g_ntNextProcess(g_watchCursor, PROC_WATCH_RIGHTS, 0, 0, &next);
         if (st != 0) {
             if (g_watchCursor && st != NT_NO_MORE_ENTRIES) {
-                // 游标异常（例如句柄失效）：清掉，下一轮从头重建。
-                CloseHandle(g_watchCursor);
-                g_watchCursor = NULL;
+                // 游标异常（例如句柄失效）：退回旧游标；没有才从头重建。
+                ProcWatchDropCursor();
             }
             break;
         }
-        if (g_watchCursor) CloseHandle(g_watchCursor);
+        if (g_watchCursor) ProcWatchTrailPush(g_watchCursor);
         g_watchCursor = next;
         ProcWatchInspect(next, match);
     }
