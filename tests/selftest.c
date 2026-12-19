@@ -98,6 +98,20 @@ int main(void) {
         g_pinN = 0;
     }
     {
+        // 已抓取偏移/版本变化后须重启游戏：标记后看门狗不得重试本进程。
+        ZeroMemory(g_pinPids, sizeof(g_pinPids));
+        g_pinN = 0;
+        g_pinPids[0].pid = 0x5E7E1003u;
+        g_pinN = 1;
+        check(!g_pinPids[0].needRestart, "needRestart defaults false");
+        PinMarkRestart(0x5E7E1004u);
+        check(!g_pinPids[0].needRestart, "needRestart ignores unknown pid");
+        PinMarkRestart(g_pinPids[0].pid);
+        check(g_pinPids[0].needRestart, "needRestart set/get");
+        ZeroMemory(g_pinPids, sizeof(g_pinPids));
+        g_pinN = 0;
+    }
+    {
         // 注入 stub：合法形态才清零各视图和字符串槽；错误形态绝不碰对象。
         unsigned char *page = (unsigned char *)VirtualAlloc(
             NULL, 0x4000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
@@ -172,6 +186,51 @@ int main(void) {
                       "inject stub rejects invalid object shape");
             }
             VirtualFree(page, 0, MEM_RELEASE);
+        }
+    }
+    {
+        // 注入整条路径回归：stub 写入游戏对象的字符串槽不能指向随后被释放的代码页。
+        // 构造假服务对象，注入返回并等待片刻后槽指针仍须可读且内容为 "0"。
+        unsigned char *arena = (unsigned char *)VirtualAlloc(
+            NULL, 0x4000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        check(arena != NULL, "inject writer test alloc");
+        if (arena) {
+            memset(arena, 0, 0x4000);
+            unsigned char *obj = arena + 0x1000;
+            DWORD svcRva = 0x100, defRva = 0x200, voff = 0x120;
+            *(ULONGLONG *)(arena + svcRva) = (ULONGLONG)(ULONG_PTR)obj;
+            arena[defRva] = 1;
+            memcpy(obj + 0x88, "overrideArchive", 16);
+            *(unsigned int *)(obj + 0x10) = 0x3F800000;
+            *(unsigned int *)(obj + 0x14) = 1;
+            *(unsigned int *)(obj + 0x18) = 1;
+            *(unsigned int *)(obj + voff) = 0x3F800000;
+            *(unsigned int *)(obj + voff + 4) = 1;
+            *(unsigned int *)(obj + voff + 8) = 1;
+            FILE *oldLog = g_pinLog;
+            g_pinLog = _wfopen(L"NUL", L"w");
+            BOOL ok = InjectSvcWriter(GetCurrentProcessId(), arena, svcRva, defRva,
+                                      voff, TRUE, 200);
+            if (g_pinLog) fclose(g_pinLog);
+            g_pinLog = oldLog;
+            Sleep(30);
+            ULONGLONG p0 = *(volatile ULONGLONG *)(obj + 0x08);
+            char z[2] = { '?', '?' };
+            SIZE_T zg = 0;
+            BOOL readable = p0 && ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(ULONG_PTR)p0,
+                                                    z, 2, &zg) && zg == 2;
+            check(ok && arena[defRva] == 0 &&
+                  *(unsigned int *)(obj + 0x10) == 0 &&
+                  *(unsigned int *)(obj + 0x14) == 0 &&
+                  *(unsigned int *)(obj + 0x18) == 0,
+                  "inject writer zeroes views and default byte");
+            check(*(ULONGLONG *)(obj + 0x08) == p0 &&
+                  *(ULONGLONG *)(obj + 0x50) == p0 &&
+                  *(ULONGLONG *)(obj + 0x118) == p0 &&
+                  *(ULONGLONG *)(obj + 0x160) == p0 &&
+                  readable && z[0] == '0' && z[1] == 0,
+                  "inject writer string slots stay readable");
+            VirtualFree(arena, 0, MEM_RELEASE);
         }
     }
     {
@@ -293,14 +352,6 @@ int main(void) {
         check(!LiveRecMatches(&r, pids, 1), "live rec rejects reused pid");
     }
     {
-        ULONGLONG u = 100, e = 200, c = 50;
-        check(!IniUseUserFile(u, e, c), "ini: older than exe is ignored");
-        check(IniUseUserFile(u + 200, e, c), "ini: newer than exe and cache wins");
-        check(!IniUseUserFile(u + 200, e, u + 300), "ini: older than cache is ignored");
-        check(IniUseUserFile(u + 200, 0, 0), "ini: unknown exe time still usable");
-        check(!IniUseUserFile(0, e, 0), "ini: missing user file is ignored");
-    }
-    {
         static const char fakeIni[] = "[retail]\r\nuncensor_rva = 0x123456\r\n";
         char vb[64];
         g_resIni = (const BYTE*)fakeIni;
@@ -332,6 +383,8 @@ int main(void) {
             check(strstr(rbuf, "\r\nlocale_db_rva =") != NULL &&
                   strstr(rbuf, "\r\n locale_db_rva") == NULL,
                   "saved ini locale line clean");
+            check(strstr(rbuf, "expan_pairs") == NULL,
+                  "invalid expan_pairs not written");
         }
         // 非默认值才写，且排在该段最后（violence_rva 之后、段尾空行之前）。
         so.svc_value_off = 0x140;
@@ -363,7 +416,7 @@ int main(void) {
         check(!IniGetString(tmpIni, L"forever", L"locale_db_rva", lv, 64),
               "non-retail save omits locale_db_rva");
         DeleteFileW(tmpIni);
-        // 启动时没有外部 ini，首次保存后不重启也能读到新版本。
+        // 启动时没有缓存 ini，首次保存后不重启也能读到新版本；只写 AppData 缓存。
         g_iniResolved = TRUE;
         wcscpy(g_iniCachePath, tmpIni);
         wchar_t exe[MAX_PATH] = L"", expected[64], actual[64], hash[80];
@@ -373,15 +426,45 @@ int main(void) {
         check(ReadRecordedBuild(CK_FOREVER, actual, 64, hash, 80) && !wcscmp(actual, expected),
               "read newly saved version without restart");
         check(!g_iniActivePath[0] && !g_savedIniPath[CK_RETAIL], "other sections retain startup source");
-        wcscpy(g_iniUserPath, tmpIni);
         g_iniCachePath[0] = 0;
-        check(SaveOffsets(CK_FOREVER, &fo, exe) &&
-              ReadRecordedBuild(CK_FOREVER, actual, 64, hash, 80) && !wcscmp(actual, expected),
-              "read user file when cache unavailable");
+        check(!SaveOffsets(CK_FOREVER, &fo, exe), "save fails when cache path unavailable");
         g_savedIniPath[CK_FOREVER] = NULL;
-        g_iniUserPath[0] = 0;
         g_iniResolved = FALSE;
         DeleteFileW(tmpIni);
+    }
+    {
+        // AppData 配置目录真实可建、可写：用独立探针文件走同一套落盘路径
+        // （SaveOffsetsTo / IniWriteSettings），不碰真实缓存 ini。
+        wchar_t dir[MAX_PATH] = L"";
+        check(AppDataDir(dir, MAX_PATH), "appdata dir resolves");
+        wchar_t probe[1200] = L"";
+        if (dir[0]) _snwprintf(probe, 1200, L"%ls\\selftest_probe.ini", dir);
+        DeleteFileW(probe);
+        const ClientMeta *m = MetaForKind(CK_RETAIL);
+        ClientOffsets po = { .uncensor_rva = 0x123456, .svc_rva = 0x123460,
+                             .region_rva = 0x123470, .sig_rva = 0x123480, .svc_value_off = 0x120 };
+        check(m && probe[0] && SaveOffsetsTo(probe, L"retail", m, &po, NULL),
+              "appdata ini writable");
+        DWORD pv = 0;
+        check(IniTryFile(probe, L"retail", L"uncensor_rva", FALSE, &pv) && pv == 0x123456,
+              "appdata ini reads back");
+        check(IniWriteSettings(probe, TRUE, FALSE), "appdata settings writable");
+        check(IniTryFile(probe, L"settings", L"inject", TRUE, &pv) && pv == 1,
+              "appdata settings reads back");
+        check(DeleteFileW(probe), "appdata probe cleaned up");
+        // 启动时可写性探测：无 ini / 已有 ini 均可写时通过，目录不存在时失败。
+        wcscpy(g_iniCachePath, probe);
+        check(IniWriteProbe(), "write probe passes for new file");
+        FILE *pf = _wfopen(probe, L"wb");
+        if (pf) { fputs("[settings]\r\n", pf); fclose(pf); }
+        check(IniWriteProbe(), "write probe passes for existing ini");
+        DeleteFileW(probe);
+        wchar_t bad[1200] = L"";
+        DWORD tn2 = GetTempPathW(1200, bad);
+        if (tn2 && tn2 < 1100) wcscat(bad, L"cnwow_no_such_dir_xyz\\x.ini");
+        wcscpy(g_iniCachePath, bad);
+        check(!IniWriteProbe(), "write probe fails on missing dir");
+        g_iniCachePath[0] = 0;
     }
     {
         // 共用设置统一写到最上端 [settings]；旧格式散落在各段的键被清掉，
@@ -740,17 +823,25 @@ int main(void) {
     check(OffReady(&off) == TRUE, "OffReady ignores diagnostic region");
     ClientOffsets off2 = { .uncensor_rva = 1, .svc_rva = 2, .sig_rva = 3 };
     check(OffReady(&off2) == TRUE, "OffReady defaults svc_value_off");
-    // 固定读 exe 同目录 ini，避免本机 AppData 缓存影响结果。
+    // expan_pairs 不再内置：缺失时退回单字节扫描；手工填了仍走两字节预筛。
     g_iniResolved = TRUE;
-    g_iniUserPath[0] = 0;
     g_iniCachePath[0] = 0;
-    GetIniPath(g_iniActivePath, 1200);
-    g_iniActiveIsCache = FALSE;
-    LoadExpanPairs();
-    check(g_expanPairsValid &&
-          g_expanPairs[0][0] == 0x06 && g_expanPairs[0][1] == 0x00 &&
-          g_expanPairs[1][0] == 0x40 && g_expanPairs[1][1] == 0x3F,
-          "expan_pairs loaded from ini");
+    wchar_t expanIni[512] = L"";
+    {
+        DWORD tn = GetTempPathW(512, expanIni);
+        if (tn && tn < 500) wcscat(expanIni, L"cnwow_selftest_expan.tmp");
+        DeleteFileW(expanIni);
+        wcscpy(g_iniActivePath, expanIni);
+        LoadExpanPairs();
+        check(!g_expanPairsValid, "expan_pairs missing falls back to byte scan");
+        FILE *ef = _wfopen(expanIni, L"wb");
+        if (ef) { fputs("[retail]\r\nexpan_pairs = 0x0600, 0x403F\r\n", ef); fclose(ef); }
+        LoadExpanPairs();
+        check(g_expanPairsValid &&
+              g_expanPairs[0][0] == 0x06 && g_expanPairs[0][1] == 0x00 &&
+              g_expanPairs[1][0] == 0x40 && g_expanPairs[1][1] == 0x3F,
+              "expan_pairs loaded from ini");
+    }
     check(wcscmp(VerifySkipText(2), L"已抓取，重启游戏") == 0, "skip text: saved");
     check(wcscmp(VerifySkipText(6), L"抓取失败") == 0, "skip text: scan failed");
     check(wcscmp(VerifySkipText(8), L"区域未知") == 0, "skip text: unknown region");
@@ -1045,6 +1136,7 @@ int main(void) {
     swprintf(sub, MAX_PATH, L"%ls\\_classic_era_", dir);
     _wrmdir(sub);
     _wrmdir(dir);
+    if (expanIni[0]) DeleteFileW(expanIni);
 
     printf("%d failure(s)\n", failures);
     return failures ? 1 : 0;
