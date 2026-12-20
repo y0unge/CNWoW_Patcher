@@ -74,7 +74,7 @@
 #define COL_ORANGE   RGB(0xE8,0x94,0x3A)
 #define COL_GRAY     RGB(0x5C,0x64,0x70)
 #define COL_GOLD     RGB(0xFF,0xD7,0x00)
-#define APP_VER  L"v1.40.1"
+#define APP_VER  L"v1.41.0"
 
 #define IDC_START_BTN  1003
 #define IDC_STATUS_DOT 1004
@@ -287,7 +287,7 @@ static int HasHashPairCluster(const unsigned char *buf, SIZE_T lo, SIZE_T hi,
 #define PATCH_ACTIVE_MS 20000
 #define PATCH_FULL_MS   10000
 #define PIN_RETRY_MS    1000  // pin 线程失败退出后的重试间隔
-// 单个客户端进程的硬上限：启动 2 分钟后不再读写它的内存。
+// 单个客户端进程的硬上限：启动 2 分钟后不再读写它的内存（暴力/审查持续监视除外）。
 // 唯一例外：patcher 启动时已在运行的进程，允许做一次只读状态重探测。
 #define PROC_MAX_MS 120000
 // 暴力档位监视上限：进入世界时客户端会把档位钳回 1（通常约启动后 2 分钟），
@@ -1536,7 +1536,9 @@ static DWORD WINAPI FullScanThread(LPVOID p) {
             return 0;
         }
         // 两字节前缀一个候选都没有：可能是客户端格式变了，用单字节预筛重扫一次。
-        if (parsedWritten == 0 && parsedVerified == 0 && parsedWriteFailed == 0 &&
+        // 前缀配置缺失时 ScanRegion 本身已经走单字节路径，不要再重复扫一遍。
+        if (g_expanPairsValid &&
+            parsedWritten == 0 && parsedVerified == 0 && parsedWriteFailed == 0 &&
             parsedUnread == 0 && t2n == 0) {
             PinLog("scan pair miss pid=%lu, byte fallback", (unsigned long)j->pid);
             c = PatchPid(j->pid, j->target, &parsedWritten, &parsedVerified, &parsedWriteFailed,
@@ -1665,7 +1667,7 @@ static BYTE *FindWowModuleBase(DWORD pid) {
 }
 
 // 日志只保留最近 20 次运行（含当前；每次启动先写 "session start"），
-// 另有 4 MB 上限兜底，避免日志无限增长。
+// 总上限 4 MB。扫描/重试等细节全部写入。
 #define PIN_LOG_MAX_SESSIONS 20
 #define PIN_LOG_MAX_BYTES (4 * 1024 * 1024)
 
@@ -1802,7 +1804,6 @@ static void PinLogW(const wchar_t *fmt, ...) {
     }
     LeaveCriticalSection(&g_pinFileCS);
 }
-
 // ============================================================================
 // [06] INI 配置与持久化
 // ============================================================================
@@ -1988,8 +1989,8 @@ static void ResolveIniSources(void) {
         _snwprintf(g_iniCachePath, 1200, L"%ls\\%ls", dir, INI_FILE_NAME);
     ULONGLONG cacheT = IniFileTime(g_iniCachePath);
     if (cacheT) wcscpy(g_iniActivePath, g_iniCachePath);
-    PinLogW(L"ini cache=%ls", g_iniCachePath[0] ? g_iniCachePath : L"?");
-    PinLogW(L"ini source=%ls", g_iniActivePath[0] ? L"cache" : L"embedded");
+    PinLogW(L"ini cache=%ls source=%ls", g_iniCachePath[0] ? g_iniCachePath : L"?",
+            g_iniActivePath[0] ? L"cache" : L"embedded");
 }
 // 启动时可写性探测：提前发现 %LOCALAPPDATA% 配置目录/ini 不可写（权限、只读、
 // 杀软拦截），不必等首次扫描保存时才失败。只建/删探针临时文件、以写权限打开
@@ -2686,7 +2687,7 @@ static void LoadExpanPairs(void) {
         PinLog("expan_pairs t2=%02X%02X desc=%02X%02X",
                g_expanPairs[0][0], g_expanPairs[0][1], g_expanPairs[1][0], g_expanPairs[1][1]);
     else
-        PinLogW(L"expan_pairs missing/invalid: %ls (using byte scan)", buf);
+        PinLog("expan_pairs missing/invalid (using byte scan)");
 }
 
 static const wchar_t *SectionForKind(ClientKind k) {
@@ -3014,7 +3015,6 @@ static BOOL SaveOffsets(ClientKind k, const ClientOffsets *o, const wchar_t *exe
         return FALSE;
     }
     InterlockedExchangePointer(&g_savedIniPath[k], g_iniCachePath);
-    PinLogW(L"ini saved source=cache section=%ls", sec);
     IniSaveUnlock();
     return TRUE;
 }
@@ -3611,7 +3611,8 @@ static void IniReconcileOnUpdate(const wchar_t *path) {
             rewrite = TRUE;
     }
 
-    // 版本/段决策固定留一行日志：用户反馈“ini 被重置/注入没了”时靠它定位。
+    if (!rewrite) return;
+    // 只有改写或丢段时才留决策日志，避免每次启动多一行。
     {
         char appU[64] = "", keepU[96] = "";
         W2U8(appVer, appU, sizeof(appU));
@@ -3632,7 +3633,6 @@ static void IniReconcileOnUpdate(const wchar_t *path) {
                injVerValid ? "ok" : haveInjVer ? "bad" : "none",
                (int)rewrite, keepU[0] ? keepU : "-");
     }
-    if (!rewrite) return;
     for (int i = 0; i < INI_SECTION_COUNT; i++) {
         if (!presentSec[i] || keep[i]) continue;
         char secU[32] = "";
@@ -4564,14 +4564,14 @@ static void PinMarkAccessFail(DWORD pid, const char *stage, DWORD err) {
 // 看门狗按 PIN_RETRY_MS 节流重试，而不是一次失败终身跳过。
 static DWORD WINAPI UncensorPinThread(LPVOID param) {
     DWORD pid = (DWORD)(ULONG_PTR)param;
-    PinLog("-------------PID %5lu-------------", (unsigned long)pid);
+    PinLog("--- PID %lu ---", (unsigned long)pid);
     DWORD r = UncensorPinThreadBody(pid);
     EnterCriticalSection(&g_pinCS);
     for (int i = 0; i < g_pinN; i++) {
         if (g_pinPids[i].pid == pid) { g_pinPids[i].active = FALSE; break; }
     }
     LeaveCriticalSection(&g_pinCS);
-    PinLog("-------------END %5lu-------------", (unsigned long)pid);
+    PinLog("--- END %lu ---", (unsigned long)pid);
     return r;
 }
 
@@ -4744,9 +4744,9 @@ static DWORD WINAPI UncensorPinThreadBody(DWORD pid) {
             wchar_t bver[64] = L"?", bsha[80] = L"?";
             if (ReadRecordedBuild(kind, bver, 64, bsha, 80))
                 PinLog("build pid=%lu version=%ls sha256=%ls (ini record)",
-                       (unsigned long)pid, bver, bsha);
+                        (unsigned long)pid, bver, bsha);
             else
-                PinLog("build pid=%lu version=? sha256=? (ini record missing; not computed)",
+                PinLog("build pid=%lu version=? (ini record missing; not computed)",
                        (unsigned long)pid);
         }
     }
@@ -5421,19 +5421,12 @@ static void PatchAll(void) {
     ULONGLONG scanWin = LocaleScanWindowMs();
     for (int i = 0; i < g_targetCount; i++) {
         ULONGLONG ageMs = g_targets[i].startTime ? (nowFile - g_targets[i].startTime) / 10000 : 0;
-        // 窗口结束仍未改到运行时表：记为“界面未读回”。g_done 可能已经先被
-        // 第一个循环标记，所以不能只在 !done 分支里设置。
-        if (ageMs >= scanWin && !g_targets[i].parsedDone)
-            VerifySetLocale(g_targets[i].pid, 3);
+        // 窗口到点不再仅凭时间判“界面未读回”：交给上面的 verifyOnly 只读探测
+        // 判定（槽位忙则 probe defer，下一轮再试）；探测完成前保持“检测中”。
         BOOL done = FALSE;
         for (int d = 0; d < g_doneN; d++) if (g_done[d] == g_targets[i].pid) { done = TRUE; break; }
-        if (!done) {
-            if (ageMs >= scanWin) {
-                if (g_doneN < MAX_PROC) g_done[g_doneN++] = g_targets[i].pid;
-                done = TRUE;
-            } else if (!g_targets[i].parsedDone) {
-                canScan[i] = TRUE;  // 还没写进运行时解析表：参与全量扫描轮转
-            }
+        if (!done && ageMs < scanWin && !g_targets[i].parsedDone) {
+            canScan[i] = TRUE;  // 还没写进运行时解析表：参与全量扫描轮转
         }
     }
     // 全量扫描慢（实测可达 25 秒），同一时间只跑一个；按 g_scanTurn 轮转，
@@ -5712,7 +5705,7 @@ static void BuildLatestClientStatus(wchar_t *out, int cap, COLORREF *outColor, B
 
     wchar_t violence[40] = L"";
     if (r->antiState == 1) {
-        if (r->vViolence == 1) { applicable++; ok++; wcscpy(violence, L"暴力√"); }
+        if (r->vViolence == 1) { applicable++; ok++; wcscpy(violence, L"暴力√（退出后失效）"); }
         else if (r->vViolence == 2) { applicable++; bad++; wcscpy(violence, L"暴力×"); }
         else if (r->vViolence == 3) { applicable++; unread++; wcscpy(violence, L"暴力×"); }
         else if (r->vViolence == 0) { applicable++; pending++; wcscpy(violence, L"暴力…"); }
@@ -5722,7 +5715,7 @@ static void BuildLatestClientStatus(wchar_t *out, int cap, COLORREF *outColor, B
     wcsncpy(line, who, 255); line[255] = 0;
     if (loc[0]) { wcscat(line, L" · "); wcscat(line, loc); }
     if (anti[0]) { wcscat(line, L" · "); wcscat(line, anti); }
-    if (violence[0]) { wcscat(line, L" · "); wcscat(line, violence); }
+    if (violence[0]) { wcscat(line, L"\n"); wcscat(line, violence); }
     wcsncpy(out, line, cap - 1); out[cap - 1] = 0;
 
     if (applicable == 0) *outColor = COL_GRAY;
@@ -6463,7 +6456,7 @@ static void ShowToastId(int id) {
         break;
     case TOAST_EXIT_ON:
         g_toastTitle = L"已开启自动退出";
-        g_toastBody = L"游戏正常运行 2 分钟后本程序自动退出。多开时其它客户端可能还没处理完，请谨慎开启。";
+        g_toastBody = L"游戏正常运行 2 分钟后本程序自动退出，退出后暴力档位不再维持。多开时请谨慎开启。";
         break;
     case TOAST_EXIT_OFF:
         g_toastTitle = L"已关闭自动退出";
@@ -6735,7 +6728,7 @@ static void ShowFeedbackMenu(HWND h) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     AppendMenuW(menu, MF_STRING | (g_exitAfterGame ? MF_CHECKED : 0),
-                IDM_EXIT_AFTER_GAME, L"游戏正常运行 2 分钟后退出");
+                IDM_EXIT_AFTER_GAME, L"游戏正常运行 2 分钟后退出（退出后暴力失效）");
     const wchar_t *injLabel = (!g_injectAllowed && g_injectRecommended)
                                   ? L"注入模式（建议开启）" : L"注入模式";
     AppendMenuW(menu, MF_STRING | (g_injectAllowed ? MF_CHECKED : 0),
@@ -7519,10 +7512,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPWSTR cmdLine, int nC
         CloseHandle(instMutex);
         return 0;
     }
-    PinLog("session start pid=%lu", (unsigned long)GetCurrentProcessId());
     {
-        wchar_t self[1200];
-        if (GetModuleFileNameW(NULL, self, 1200)) PinLogW(L"module=%ls", self);
+        wchar_t self[1200] = L"?";
+        GetModuleFileNameW(NULL, self, 1200);
+        PinLogW(L"session start pid=%lu ver=%ls module=%ls",
+                (unsigned long)GetCurrentProcessId(), APP_VER, self);
     }
 
     HMODULE u32 = GetModuleHandleW(L"user32.dll");
